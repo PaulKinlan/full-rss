@@ -914,6 +914,51 @@ describe("Feed expansion, Markdown/HTML extraction, KV cache, and Cache API", ()
         );
         expect(limitedRes.status).toBe(429);
         expect(limitedRes.headers.get("retry-after")).toBe("60");
+
+        // 8. Workers AI TL;DR (?summary=1) end-to-end on /article with KV summary caching
+        const longArticleHtml = `<!doctype html><html><head><title>Long Edge Post</title></head><body><article><h1>Long Edge Post</h1><p>${
+          "Cloudflare Workers runs isolated JavaScript close to readers with built-in KV and AI bindings. ".repeat(18)
+        }</p></article></body></html>`;
+        let aiCalls = 0;
+        const mockAi = {
+          run: async () => {
+            aiCalls++;
+            return { response: "- Runs at the edge.\n- Integrates KV and AI." };
+          },
+        } as unknown as Ai;
+
+        await withStubbedFetch(
+          (u2) => {
+            const parsed2 = new URL(u2);
+            if (parsed2.hostname === "cloudflare-dns.com") {
+              return dohAnswer(
+                parsed2.searchParams.get("name")!,
+                parsed2.searchParams.get("type")!,
+              );
+            }
+            return new Response(longArticleHtml, {
+              status: 200,
+              headers: { "content-type": "text/html" },
+            });
+          },
+          async () => {
+            const sumUrl =
+              `https://${SELF_HOST}/article?url=${
+                encodeURIComponent("https://example.com/posts/long-ai")
+              }&summary=1&format=json`;
+            const s1 = await invokeWorker(new Request(sumUrl), { AI: mockAi });
+            expect(s1.status).toBe(200);
+            const jSum1 = await s1.json() as { summary?: string; readingTimeMinutes?: number };
+            expect(jSum1.summary).toContain("Runs at the edge.");
+            expect(jSum1.readingTimeMinutes).toBeGreaterThanOrEqual(1);
+            expect(aiCalls).toBe(1);
+
+            // Second call reads BOTH article and AI summary from KV -> zero extra AI calls!
+            const s2 = await invokeWorker(new Request(sumUrl), { AI: mockAi });
+            expect(s2.status).toBe(200);
+            expect(aiCalls).toBe(1);
+          },
+        );
       },
     );
   });

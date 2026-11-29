@@ -63,6 +63,10 @@ Every outbound network request in the application routes exclusively through **`
 | `links` | `1`, `0` | `1` (keep sanitized `http(s)`/`mailto:` links) |
 | `limit` | `1`–`15` | `10` |
 | `mode` | `article` (Readability), `full` (cleaned body) | `article` |
+| `summary` | `1`, `0` | `0` (prepend cached 2–3 bullet Workers AI TL;DR) |
+| `include` | comma-separated keywords | *(none)* |
+| `exclude` | comma-separated keywords | *(none)* |
+| `minWords` | integer `0`–`5000` | `0` |
 | `force` | `1`, `0` | `0` (skip items already containing full content) |
 | `autodiscover` | `1`, `0` | `1` |
 
@@ -114,8 +118,9 @@ bash tools/full-gate.sh           # full landing gate (typecheck + single-egress
 | `worker.ts` | Cloudflare Workers entrypoint wiring `ARTICLE_CACHE`, `RATE_LIMITER`, `caches.default`, `FULL_RSS_SELF_HOSTS`, and `ctx.waitUntil`. |
 | `server.ts` | HTTP routing, rate limiting, conditional HTTP (`ETag`/`304`/`HEAD`), Cache API, request deadline, and hardened response headers. |
 | `egress.ts` | Single outbound network boundary (`parseFetchableUrl`, `guardedFetchWithUrl`, `guardedFetch`, DoH DNS checks, capped streams). |
-| `content.ts` | Article extraction (`@mozilla/readability` + `linkedom/worker` + `cheerio` + `turndown`), shared HTML sanitizer, single-flight coalescing, and 6-hour KV cache. |
-| `feed.ts` | Bounded concurrent feed expansion, smart full-content skip, per-item diagnostics, and RSS 2.0 / Atom 1.0 / JSON Feed 1.1 / Markdown exporters. |
+| `content.ts` | Article extraction (`@mozilla/readability` + `linkedom/worker` + `cheerio` + `turndown`), metadata (byline/leadImage/readingTime), shared HTML sanitizer, single-flight coalescing, and 6-hour KV cache. |
+| `summarize.ts` | Optional Workers AI (`@cf/meta/llama-3.2-3b-instruct`) TL;DR bullet summarization with 6-hour KV caching and HTML sanitization. |
+| `feed.ts` | Unified input parsing (RSS 1.0/2.0, Atom 1.0, JSON Feed 1.0/1.1), bounded concurrent expansion, keyword/minWords filtering, diagnostics, and RSS 2.0 / Atom 1.0 / JSON Feed 1.1 / Markdown exporters. |
 | `discover.ts` | Website HTML → RSS/Atom/JSON Feed autodiscovery via `egress.ts`. |
 | `opml.ts` | Pure XML OPML 1.0/2.0 parser and bulk rewriter (2 MiB cap, zero network I/O). |
 | `mcp.ts` | Streamable HTTP MCP JSON-RPC 2.0 endpoint (`/mcp`). |

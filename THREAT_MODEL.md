@@ -157,14 +157,17 @@ the fetch, as does an empty answer set. Fail-closed everywhere:
 ### Cloudflare Workers storage, rate limiting, and request isolation
 
 - **Workers KV (`ARTICLE_CACHE`):** uses native `expirationTtl: 21600` (6 hours).
-  Keys are fixed 132-byte ASCII strings
-  `v2:<sha256(url)>:<sha256(policyKey|variantKey)>` (staying well under KV's
+  Article keys are fixed 132-byte ASCII strings
+  `v3:<sha256(url)>:<sha256(policyKey|variantKey)>` (staying well under KV's
   512-byte key limit regardless of how many `FULL_RSS_SELF_HOSTS` are
   configured) while preserving exact per-policy AND per-extraction-variant
-  (`mode`, `images`, `links`) cache isolation. Payloads are gzipped Markdown
-  (`<= 5 MiB` uncompressed, well under KV's 25 MiB value limit) and are
-  decompressed through `readCappedStream` and sanitized via `sanitizeArticleHtml`
-  on every read.
+  (`mode`, `images`, `links`) cache isolation. Payloads hold gzipped derived
+  Markdown plus sanitized metadata strings (`byline`, `siteName`, `leadImage`,
+  never source HTML, `<= 5 MiB` uncompressed) and are decompressed through
+  `readCappedStream` and sanitized via `sanitizeArticleHtml` on every read.
+  Optional AI TL;DR summaries are cached separately under
+  `sum:v1:<sha256(markdown)>` (`<= 16 KiB` uncompressed) and re-sanitized on
+  every read.
 - **Cloudflare Cache API (`caches.default`):** when `FULL_RSS_SELF_HOSTS` is
   explicitly configured, `server.ts` optionally caches `200 OK` expanded feed
   responses (`rss`, `atom`, `json`, `md`) for 5 minutes
@@ -282,7 +285,16 @@ not be seen.
   body cap, `GET /mcp` capability metadata), routing all three tools
   (`discover_feeds`, `expand_feed`, `extract_article`) through the same egress
   guard, rate limiter, 30-second deadline, KV cache, and log sanitizer.
-- `feed.ts` sanitizes **feed-supplied** markup with the same shared
+- `summarize.ts` implements optional `?summary=1` TL;DR bullet points backed by
+  Cloudflare Workers AI (`env.AI`, `@cf/meta/llama-3.2-3b-instruct`). Model
+  input is capped at 8,000 characters with a prompt-injection-resistant system
+  prompt; model output is treated as untrusted, capped at 3 bullets, cached in
+  KV under `sum:v1:<sha256(markdown)>`, and sanitized through
+  `sanitizeArticleHtml` (`images: false, links: false`) on every read.
+- `feed.ts` parses RSS 1.0/2.0, Atom 1.0, and JSON Feed 1.0/1.1 (`parseAnyFeed`),
+  applies optional keyword filters (`?include=`, `?exclude=`, `?minWords=`) via
+  bounded plain substring matching (max 10 terms × 64 chars, zero user RegExp
+  to prevent ReDoS), and sanitizes **feed-supplied** markup with the same shared
   `sanitizeArticleHtml` policy at the single export boundary across all four
   output formats (`exportFeed` RSS 2.0, `exportAtomFeed` Atom 1.0,
   `exportJsonFeed` JSON Feed 1.1, and `exportMarkdownFeed` Markdown digest):

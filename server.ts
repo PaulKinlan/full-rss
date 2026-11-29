@@ -9,7 +9,6 @@
 */
 
 import process from "node:process";
-import { parseFeed } from "@mikaelporttila/rss";
 import {
   type ArticleCache,
   computeExtractVariantKey,
@@ -41,6 +40,8 @@ import {
   FEED_CONTENT_TYPES,
   type FeedFormat,
   MAX_ALLOWED_ARTICLES,
+  parseAnyFeed,
+  parseFilterKeywords,
   processFeedWithDiagnostics,
 } from "./feed.ts";
 import { sanitizeForLog } from "./log-sanitize.ts";
@@ -50,6 +51,7 @@ import {
   MAX_OPML_BYTES,
   rewriteOpml,
 } from "./opml.ts";
+import { type AiTextGenerator, summarizeArticle } from "./summarize.ts";
 import { renderArticlePage } from "./templates/article.ts";
 import { CLIENT_SCRIPT } from "./templates/client.ts";
 import { index } from "./templates/index.ts";
@@ -88,6 +90,8 @@ export type HandleRequestOptions = {
   feedCache?: Cache;
   /** Optional Cloudflare Rate Limiting binding protecting outbound-fetching routes. */
   rateLimiter?: RateLimiter;
+  /** Optional Workers AI text summarizer for `?summary=1` TL;DR bullet points. */
+  summarizer?: AiTextGenerator;
   /** Optional waitUntil callback for background cache writes (bound to ctx.waitUntil). */
   waitUntil?: (promise: Promise<unknown>) => void;
   /** Override aggregate request timeout in ms. */
@@ -341,6 +345,13 @@ const parseLimitParam = (raw: string | null): number => {
 const parseModeParam = (raw: string | null): ExtractMode =>
   (raw ?? "").trim().toLowerCase() === "full" ? "full" : "article";
 
+const parseMinWordsParam = (raw: string | null): number => {
+  if (!raw) return 0;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(5000, n);
+};
+
 const matchesIfNoneMatch = (
   header: string | null,
   etag: string,
@@ -433,6 +444,9 @@ const handleOpmlPost = async (
   let links = true;
   let limit = DEFAULT_MAX_ARTICLES;
   let mode: ExtractMode = "article";
+  let summary = false;
+  let include = "";
+  let exclude = "";
 
   if (ct.includes("application/x-www-form-urlencoded")) {
     const params = new URLSearchParams(rawBody);
@@ -442,6 +456,9 @@ const handleOpmlPost = async (
     links = parseBoolParam(params, "links", true);
     limit = parseLimitParam(params.get("limit"));
     mode = parseModeParam(params.get("mode"));
+    summary = parseBoolParam(params, "summary", false);
+    include = (params.get("include") ?? "").trim();
+    exclude = (params.get("exclude") ?? "").trim();
   }
 
   if (!opmlXml.trim()) {
@@ -459,6 +476,9 @@ const handleOpmlPost = async (
       links,
       limit,
       mode,
+      summary,
+      include: include || undefined,
+      exclude: exclude || undefined,
     });
     return new Response(result.xml, {
       status: 200,
@@ -529,6 +549,7 @@ const handleRoutedRequest = async (
       signal,
       egressOptions,
       articleCache: options?.articleCache,
+      summarizer: options?.summarizer,
       inFlight: options?.inFlight,
       structuredLogs: options?.structuredLogs,
       serviceOrigin,
@@ -568,11 +589,18 @@ const handleRoutedRequest = async (
     const images = parseBoolParam(searchParams, "images", true);
     const links = parseBoolParam(searchParams, "links", true);
     const mode = parseModeParam(searchParams.get("mode"));
+    const wantSummary = parseBoolParam(searchParams, "summary", false);
     const format = (searchParams.get("format") ?? "html").trim().toLowerCase();
 
     if (!url) {
       return await streamHtmlResponse(
-        renderArticlePage({ serviceOrigin, images, links, mode }),
+        renderArticlePage({
+          serviceOrigin,
+          images,
+          links,
+          mode,
+          summary: wantSummary,
+        }),
         200,
         HTML_HEADERS,
         isHead,
@@ -633,8 +661,21 @@ const handleRoutedRequest = async (
         mode,
       });
 
+      const summary = wantSummary
+        ? await summarizeArticle(article.title, article.markdown, {
+          summarizer: options?.summarizer,
+          store: fallbackStore,
+          structuredLogs: options?.structuredLogs,
+        })
+        : null;
+
       if (format === "md" || format === "markdown") {
-        const etag = `W/"${sha256Hex(article.markdown).slice(0, 24)}"`;
+        const mdBody = summary
+          ? `> **TL;DR**\n>\n${
+            summary.markdown.split("\n").map((l) => `> ${l}`).join("\n")
+          }\n\n${article.markdown}`
+          : article.markdown;
+        const etag = `W/"${sha256Hex(mdBody).slice(0, 24)}"`;
         const headers = {
           ...FEED_HEADERS,
           "content-type": "text/markdown; charset=utf-8",
@@ -644,7 +685,7 @@ const handleRoutedRequest = async (
         if (matchesIfNoneMatch(req.headers.get("if-none-match"), etag)) {
           return new Response(null, { status: 304, headers });
         }
-        return new Response(isHead ? null : article.markdown, {
+        return new Response(isHead ? null : mdBody, {
           status: 200,
           headers,
         });
@@ -655,10 +696,15 @@ const handleRoutedRequest = async (
           {
             url: article.finalUrl,
             title: article.title,
+            byline: article.byline,
+            siteName: article.siteName,
+            leadImage: article.leadImage,
             wordCount: article.wordCount,
+            readingTimeMinutes: article.readingTimeMinutes,
             cacheStatus: article.cacheStatus,
+            ...(summary ? { summary: summary.markdown } : {}),
             markdown: article.markdown,
-            html: article.html,
+            html: summary ? `${summary.html}\n${article.html}` : article.html,
           },
           null,
           2,
@@ -674,6 +720,8 @@ const handleRoutedRequest = async (
           serviceOrigin,
           url,
           article,
+          summaryHtml: summary?.html,
+          summary: wantSummary,
           images,
           links,
           mode,
@@ -825,6 +873,12 @@ const handleRoutedRequest = async (
   const mode = parseModeParam(searchParams.get("mode"));
   const force = parseBoolParam(searchParams, "force", false);
   const autodiscover = parseBoolParam(searchParams, "autodiscover", true);
+  const wantSummary = parseBoolParam(searchParams, "summary", false);
+  const includeRaw = (searchParams.get("include") ?? "").trim();
+  const excludeRaw = (searchParams.get("exclude") ?? "").trim();
+  const includeKeywords = parseFilterKeywords(includeRaw);
+  const excludeKeywords = parseFilterKeywords(excludeRaw);
+  const minWords = parseMinWordsParam(searchParams.get("minWords"));
 
   const { selfHostsConfigured, egressOptions, serviceOrigin } =
     await buildEgressContext(req, options);
@@ -856,11 +910,16 @@ const handleRoutedRequest = async (
   let feedCacheKey: Request | undefined;
   if (feedCache != null) {
     const policyHash = sha256Hex(computePolicyKey(egressOptions));
+    const filterKey = sha256Hex(
+      `${includeKeywords.join(",")}|${excludeKeywords.join(",")}|${minWords}|s=${
+        wantSummary ? "1" : "0"
+      }`,
+    ).slice(0, 16);
     const variant = `${computeExtractVariantKey({ mode, images, links })}&fmt=${format}&lim=${limit}&f=${
       force ? "1" : "0"
-    }`;
+    }&fl=${filterKey}`;
     feedCacheKey = new Request(
-      `https://full-rss.cache.internal/v2/feed?url=${
+      `https://full-rss.cache.internal/v3/feed?url=${
         encodeURIComponent(target.href)
       }&policy=${policyHash}&v=${encodeURIComponent(variant)}`,
       { method: "GET" },
@@ -886,6 +945,8 @@ const handleRoutedRequest = async (
             "x-fullrss-expanded",
             "x-fullrss-cached",
             "x-fullrss-fallback",
+            "x-fullrss-filtered",
+            "x-fullrss-summarized",
           ]
         ) {
           const val = cached.headers.get(passthrough);
@@ -915,6 +976,7 @@ const handleRoutedRequest = async (
   logInfo(`Fetching feed from ${url}`, options?.structuredLogs);
 
   let feedXml: string;
+  let feedContentType: string | null = null;
   let resolvedFeedUrl = target.href;
   let discoveredFrom: string | undefined;
 
@@ -936,6 +998,7 @@ const handleRoutedRequest = async (
     resolvedFeedUrl = finalUrl.href;
     const rawBody = await readCappedText(feedResponse, MAX_FEED_BYTES);
     const upstreamCt = feedResponse.headers.get("content-type");
+    feedContentType = upstreamCt;
 
     if (autodiscover && looksLikeHtml(upstreamCt, rawBody)) {
       const discovery = discoverFeedsFromHtml(rawBody, finalUrl.href);
@@ -964,6 +1027,7 @@ const handleRoutedRequest = async (
           );
         }
         resolvedFeedUrl = second.finalUrl.href;
+        feedContentType = second.response.headers.get("content-type");
         feedXml = await readCappedText(second.response, MAX_FEED_BYTES);
       } else {
         feedXml = rawBody;
@@ -990,7 +1054,7 @@ const handleRoutedRequest = async (
   }
 
   try {
-    const feed = await parseFeed(feedXml);
+    const feed = await parseAnyFeed(feedXml, feedContentType);
     signal.throwIfAborted();
     const contentOptions: FetchContentOptions = {
       ...egressOptions,
@@ -1007,6 +1071,16 @@ const handleRoutedRequest = async (
         ...contentOptions,
         maxArticles: limit,
         force,
+        summary: wantSummary,
+        summarizer: options?.summarizer,
+        filter:
+          includeKeywords.length > 0 || excludeKeywords.length > 0 || minWords > 0
+            ? {
+              include: includeKeywords,
+              exclude: excludeKeywords,
+              minWords,
+            }
+            : undefined,
       },
       options?.articleCache,
     );
@@ -1019,6 +1093,8 @@ const handleRoutedRequest = async (
       expandedCount: diagnostics.expandedCount,
       cachedCount: diagnostics.cachedCount,
       skippedFullCount: diagnostics.skippedFullCount,
+      filteredOutCount: diagnostics.filteredOutCount,
+      summarizedCount: diagnostics.summarizedCount,
       fallbackCount: diagnostics.fallbackCount,
       durationMs: diagnostics.durationMs,
     });
@@ -1037,6 +1113,10 @@ const handleRoutedRequest = async (
           links,
           limit,
           mode,
+          summary: wantSummary,
+          include: includeRaw,
+          exclude: excludeRaw,
+          minWords,
           diagnostics,
         }),
         200,
@@ -1051,6 +1131,10 @@ const handleRoutedRequest = async (
       links,
       limit,
       mode,
+      summary: wantSummary,
+      include: includeRaw || undefined,
+      exclude: excludeRaw || undefined,
+      minWords: minWords || undefined,
     });
     const exported = exportFeedAs(fullFeed, format, {
       images,
@@ -1071,6 +1155,12 @@ const handleRoutedRequest = async (
       "x-fullrss-fallback": String(diagnostics.fallbackCount),
       "x-fullrss-cache": "MISS",
     };
+    if (diagnostics.filteredOutCount > 0) {
+      headers["x-fullrss-filtered"] = String(diagnostics.filteredOutCount);
+    }
+    if (diagnostics.summarizedCount > 0) {
+      headers["x-fullrss-summarized"] = String(diagnostics.summarizedCount);
+    }
     if (feedCache != null) {
       headers["cache-control"] =
         `public, max-age=${FEED_CACHE_TTL_SECONDS}, stale-while-revalidate=${FEED_CACHE_SWR_SECONDS}`;

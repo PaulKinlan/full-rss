@@ -18,7 +18,7 @@ export default defineConfig({
       {
         plugins: [
           cloudflareTest({
-            wrangler: { configPath: "./wrangler.jsonc" },
+            wrangler: { configPath: "./wrangler.jsonc", environment: "test" },
             // Match @cloudflare/vitest-pool-workers' bundled workerd binary (max 2026-08-22)
             // while wrangler.jsonc targets 2026-11-29 on Cloudflare's edge.
             miniflare: {

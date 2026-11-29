@@ -31,6 +31,10 @@ export type OpmlRewriteOptions = {
   links?: boolean;
   limit?: number;
   mode?: "article" | "full";
+  summary?: boolean;
+  include?: string;
+  exclude?: string;
+  minWords?: number;
 };
 
 export type OpmlRewriteResult = {
@@ -86,6 +90,22 @@ export const buildExpandedFeedUrl = (
   }
   if (options?.mode === "full") {
     params.set("mode", "full");
+  }
+  if (options?.summary === true) {
+    params.set("summary", "1");
+  }
+  if (options?.include && options.include.trim()) {
+    params.set("include", options.include.trim());
+  }
+  if (options?.exclude && options.exclude.trim()) {
+    params.set("exclude", options.exclude.trim());
+  }
+  if (
+    options?.minWords != null &&
+    Number.isFinite(options.minWords) &&
+    options.minWords > 0
+  ) {
+    params.set("minWords", String(Math.floor(options.minWords)));
   }
   return `${base}/?${params.toString()}`;
 };
@@ -191,6 +211,10 @@ export const rewriteOpml = (
       links: options.links,
       limit: options.limit,
       mode: options.mode,
+      summary: options.summary,
+      include: options.include,
+      exclude: options.exclude,
+      minWords: options.minWords,
     });
     node.attr(attrName, wrapped);
     wrappedCount++;

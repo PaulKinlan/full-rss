@@ -515,8 +515,71 @@ p.warning,
 .prose {
   max-width: 68ch;
   font-size: 1.02rem;
-  line-height: 1.7;
+  line-height: 1.72;
   overflow-wrap: anywhere;
+}
+
+html.prose-serif .prose {
+  font-family: var(--font-serif);
+  font-size: 1.08rem;
+}
+
+html.prose-wide .prose {
+  max-width: 82ch;
+}
+
+.theme-toggle {
+  min-height: 36px;
+  padding: 0.35rem 0.65rem;
+  font-size: 0.84rem;
+  font-family: inherit;
+  font-weight: 500;
+  color: var(--muted);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.theme-toggle:hover {
+  color: var(--ink);
+  border-color: var(--muted);
+}
+
+.reader-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  margin-block-end: 1rem;
+}
+
+.segmented {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.segmented button {
+  min-height: 34px;
+  padding: 0.3rem 0.7rem;
+  border: 0;
+  border-inline-end: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.segmented button:last-child { border-inline-end: 0; }
+.segmented button[aria-pressed="true"] {
+  background: var(--surface-muted);
+  color: var(--ink);
 }
 
 .prose img {
@@ -638,6 +701,7 @@ export const renderPage = (options: PageOptions): string => {
         ${navItem("/article", "Article Reader", "article")}
         ${navItem("/opml", "OPML Converter", "opml")}
         <a href="/mcp">MCP</a>
+        <button type="button" id="theme-toggle" class="theme-toggle" aria-pressed="false" hidden>Dark mode</button>
       </nav>
     </div>
   </header>

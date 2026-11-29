@@ -110,6 +110,18 @@ export const renderOpmlPage = (
                 <input type="checkbox" name="links" value="1" checked>
                 Keep links
               </label>
+              <label class="check-row">
+                <input type="checkbox" name="summary" value="1">
+                Prepend AI TL;DR bullets
+              </label>
+            </div>
+            <div class="field">
+              <label for="opml-include">Include keywords</label>
+              <input type="text" id="opml-include" name="include" placeholder="optional comma list">
+            </div>
+            <div class="field">
+              <label for="opml-exclude">Exclude keywords</label>
+              <input type="text" id="opml-exclude" name="exclude" placeholder="sponsored, hiring">
             </div>
           </div>
         </details>

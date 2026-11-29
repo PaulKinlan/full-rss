@@ -31,7 +31,8 @@ lib/turndown-worker.ts	tests/unit/content.test.ts tests/worker/worker.test.ts to
 # not about what this file happens to contain today.
 log-sanitize.ts	tests/unit/log-sanitize.test.ts tools/single-egress.test.sh
 egress.ts	tests/unit/egress.test.ts tests/worker/egress-dns.test.ts tests/unit/content.test.ts tests/unit/discover.test.ts tests/integration/server.test.ts tests/unit/feed.test.ts tools/single-egress.test.sh
-content.ts	tests/unit/content.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
+content.ts	tests/unit/content.test.ts tests/unit/summarize.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
+summarize.ts	tests/unit/summarize.test.ts tests/unit/feed.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
 feed.ts	tests/unit/feed.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
 discover.ts	tests/unit/discover.test.ts tests/integration/server.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
 opml.ts	tests/unit/opml.test.ts tests/integration/server.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
@@ -69,8 +70,8 @@ tools/live-drive.test.sh	tools/live-drive.test.sh
 !tests/fixtures/**	# fixture data (served by tools/live-drive.sh over jsDelivr), not code any suite imports
 
 # --- a dependency or config change can invalidate any suite, so claim every suite ----------------------
-package.json	tests/unit/feed.test.ts tests/unit/content.test.ts tests/unit/discover.test.ts tests/unit/opml.test.ts tests/unit/mcp.test.ts tests/unit/egress.test.ts tests/unit/log-sanitize.test.ts tests/unit/index_template.test.ts tests/integration/server.test.ts tests/integration/worker-entry.test.ts tests/worker/egress-dns.test.ts tests/worker/worker.test.ts
-package-lock.json	tests/unit/feed.test.ts tests/unit/content.test.ts tests/unit/discover.test.ts tests/unit/opml.test.ts tests/unit/mcp.test.ts tests/unit/egress.test.ts tests/unit/log-sanitize.test.ts tests/unit/index_template.test.ts tests/integration/server.test.ts tests/integration/worker-entry.test.ts tests/worker/egress-dns.test.ts tests/worker/worker.test.ts
+package.json	tests/unit/feed.test.ts tests/unit/content.test.ts tests/unit/summarize.test.ts tests/unit/discover.test.ts tests/unit/opml.test.ts tests/unit/mcp.test.ts tests/unit/egress.test.ts tests/unit/log-sanitize.test.ts tests/unit/index_template.test.ts tests/integration/server.test.ts tests/integration/worker-entry.test.ts tests/worker/egress-dns.test.ts tests/worker/worker.test.ts
+package-lock.json	tests/unit/feed.test.ts tests/unit/content.test.ts tests/unit/summarize.test.ts tests/unit/discover.test.ts tests/unit/opml.test.ts tests/unit/mcp.test.ts tests/unit/egress.test.ts tests/unit/log-sanitize.test.ts tests/unit/index_template.test.ts tests/integration/server.test.ts tests/integration/worker-entry.test.ts tests/worker/egress-dns.test.ts tests/worker/worker.test.ts
 wrangler.jsonc	tests/worker/worker.test.ts tests/worker/egress-dns.test.ts tools/single-egress.test.sh
 tsconfig.json	tests/integration/server.test.ts tests/worker/worker.test.ts
 vitest.config.ts	tests/unit/feed.test.ts tests/integration/server.test.ts tests/worker/worker.test.ts

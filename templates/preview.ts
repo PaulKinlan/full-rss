@@ -1,5 +1,6 @@
 /*
-  templates/preview.ts - interactive Feed Preview, Diagnostics, Subscribe bar, and Autodiscovery Picker.
+  templates/preview.ts - interactive Feed Preview, Diagnostics, Jump TOC, Live Search, Typography Controls,
+  Subscribe bar, and Autodiscovery Picker.
 */
 
 import type { DiscoveryResult } from "../discover.ts";
@@ -19,6 +20,10 @@ export type PreviewOptions = {
   links: boolean;
   limit: number;
   mode: "article" | "full";
+  summary?: boolean;
+  include?: string;
+  exclude?: string;
+  minWords?: number;
   diagnostics: FeedDiagnostics;
 };
 
@@ -40,6 +45,38 @@ const PREVIEW_CSS = `
   font-size: 0.95rem;
 }
 
+.toc-list {
+  list-style: none;
+  padding: 0;
+  margin: 0.5rem 0 0;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.toc-list a {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.75rem;
+  padding: 0.45rem 0.65rem;
+  border-radius: var(--radius-sm);
+  text-decoration: none;
+  color: var(--ink);
+  font-size: 0.9rem;
+}
+
+.toc-list a:hover {
+  background: var(--surface-muted);
+  color: var(--accent);
+}
+
+.toc-meta {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 .article-card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -47,7 +84,10 @@ const PREVIEW_CSS = `
   padding: 1.5rem;
   margin-block-end: 1.5rem;
   box-shadow: var(--shadow);
+  scroll-margin-top: 1.25rem;
 }
+
+.article-card[hidden] { display: none; }
 
 .article-meta {
   display: flex;
@@ -155,6 +195,10 @@ export const renderPreviewPage = (
     links: opts.links,
     limit: opts.limit,
     mode: opts.mode,
+    summary: opts.summary === true,
+    include: opts.include || undefined,
+    exclude: opts.exclude || undefined,
+    minWords: opts.minWords || undefined,
   };
   const subscribeUrl = buildExpandedFeedUrl(
     opts.serviceOrigin,
@@ -184,12 +228,26 @@ export const renderPreviewPage = (
     ? `<p class="notice">Auto-discovered feed <code>${escapeHtml(opts.feedUrl)}</code> from <code>${escapeHtml(opts.discoveredFrom)}</code>.</p>`
     : "";
 
+  const tocItems = d.items
+    .map(
+      (item, idx) => `
+      <li>
+        <a href="#article-${idx + 1}">
+          <span>${idx + 1}. ${escapeHtml(item.title || "(untitled)")}</span>
+          <span class="toc-meta">${
+        item.readingTimeMinutes > 0 ? `${item.readingTimeMinutes} min` : ""
+      }</span>
+        </a>
+      </li>`,
+    )
+    .join("");
+
   const diagRows = d.items
     .map(
       (item, idx) => `
       <tr>
         <td>${idx + 1}</td>
-        <td>${escapeHtml(item.title || "(untitled)")}</td>
+        <td><a href="#article-${idx + 1}">${escapeHtml(item.title || "(untitled)")}</a></td>
         <td>${statusBadge(item)}</td>
         <td>${item.originalWords} → ${item.finalWords}</td>
       </tr>`,
@@ -197,7 +255,7 @@ export const renderPreviewPage = (
     .join("");
 
   const articlesHtml = d.items
-    .map((item) => {
+    .map((item, idx) => {
       const dateStr = item.published ? item.published.slice(0, 10) : "";
       const titleHtml = item.link
         ? `<a href="${escapeHtml(item.link)}" rel="noopener noreferrer">${escapeHtml(item.title)}</a>`
@@ -209,12 +267,17 @@ export const renderPreviewPage = (
       const hasComparison =
         (item.status === "expanded" || item.status === "cached") &&
         item.originalSummaryHtml.trim() !== "";
+      const searchCorpus = `${item.title} ${item.author ?? ""} ${
+        item.categories.join(" ")
+      }`.toLowerCase();
 
       return `
-      <article class="article-card">
+      <article id="article-${idx + 1}" class="article-card" data-article-card data-search="${escapeHtml(searchCorpus)}">
         <h2>${titleHtml}</h2>
         <div class="article-meta">
           ${statusBadge(item)}
+          ${item.summaryHtml ? '<span class="badge badge-ok">AI TL;DR</span>' : ""}
+          ${item.readingTimeMinutes > 0 ? `<span>~${item.readingTimeMinutes} min read</span>` : ""}
           ${dateStr ? `<time datetime="${escapeHtml(item.published ?? "")}">${escapeHtml(dateStr)}</time>` : ""}
           ${item.author ? `<span>By ${escapeHtml(item.author)}</span>` : ""}
           ${item.link ? `<a href="/article?url=${encodeURIComponent(item.link)}">Reader view</a>` : ""}
@@ -274,7 +337,7 @@ export const renderPreviewPage = (
       </div>
 
       <details class="options-disclosure" style="margin-block-end:0;">
-        <summary>Adjust extraction options</summary>
+        <summary>Adjust extraction, AI TL;DR &amp; filter options</summary>
         <form action="/preview" method="GET" style="padding:0.25rem 0.95rem 1rem;border-top:1px solid var(--border);">
           <input type="hidden" name="url" value="${escapeHtml(opts.feedUrl)}">
           <div class="options-grid" style="padding:0.75rem 0;border:0;">
@@ -314,6 +377,18 @@ export const renderPreviewPage = (
                 <input type="checkbox" name="links" value="1"${opts.links ? " checked" : ""}>
                 Keep links
               </label>
+              <label class="check-row">
+                <input type="checkbox" name="summary" value="1"${opts.summary ? " checked" : ""}>
+                AI TL;DR bullets
+              </label>
+            </div>
+            <div class="field">
+              <label for="pv-include">Include keywords</label>
+              <input type="text" id="pv-include" name="include" value="${escapeHtml(opts.include ?? "")}" placeholder="rust, wasm">
+            </div>
+            <div class="field">
+              <label for="pv-exclude">Exclude keywords</label>
+              <input type="text" id="pv-exclude" name="exclude" value="${escapeHtml(opts.exclude ?? "")}" placeholder="sponsored, hiring">
             </div>
           </div>
           <button type="submit" class="btn btn-primary btn-sm">Re-run Preview</button>
@@ -325,10 +400,24 @@ export const renderPreviewPage = (
       <div class="stats-strip">
         <span class="stat-item"><strong>${d.expandedCount + d.cachedCount}</strong> expanded (${d.cachedCount} cached)</span>
         <span class="stat-item"><strong>${d.skippedFullCount}</strong> already full</span>
+        ${d.summarizedCount > 0 ? `<span class="stat-item"><strong>${d.summarizedCount}</strong> AI TL;DR</span>` : ""}
+        ${d.filteredOutCount > 0 ? `<span class="stat-item"><strong>${d.filteredOutCount}</strong> filtered out</span>` : ""}
         <span class="stat-item"><strong>${d.fallbackCount}</strong> fallback</span>
         <span class="stat-item"><strong>+${wordDelta.toLocaleString("en-US")}</strong> words added</span>
         <span class="stat-item"><strong>${d.durationMs} ms</strong></span>
       </div>
+
+      ${
+        d.items.length > 1
+          ? `<details class="options-disclosure">
+              <summary>Jump to article (${d.items.length} items)</summary>
+              <div style="padding:0 0.75rem 0.85rem;">
+                <ol class="toc-list">${tocItems}</ol>
+              </div>
+            </details>`
+          : ""
+      }
+
       <details class="options-disclosure">
         <summary>Per-item expansion report (${d.totalItems} items)</summary>
         <div style="padding:0 0.95rem 1rem;overflow-x:auto;">
@@ -342,8 +431,26 @@ export const renderPreviewPage = (
       </details>
     </section>
 
+    <div class="reader-toolbar">
+      <search style="flex:1 1 16rem;">
+        <label for="preview-filter" class="visually-hidden">Filter previewed articles</label>
+        <input type="text" id="preview-filter" data-article-filter placeholder="Filter articles on this page…" style="min-height:40px;padding:0.45rem 0.75rem;">
+      </search>
+      <div class="btn-row">
+        <div class="segmented" role="group" aria-label="Reading font">
+          <button type="button" data-prose-font="sans" aria-pressed="true">Sans</button>
+          <button type="button" data-prose-font="serif" aria-pressed="false">Serif</button>
+        </div>
+        <div class="segmented" role="group" aria-label="Reading width">
+          <button type="button" data-prose-width="standard" aria-pressed="true">Standard</button>
+          <button type="button" data-prose-width="wide" aria-pressed="false">Wide</button>
+        </div>
+      </div>
+    </div>
+    <p id="preview-filter-status" class="sr-status" aria-live="polite"></p>
+
     <section aria-label="Expanded articles">
-      ${articlesHtml || '<p class="panel">This feed currently has no titled items to display.</p>'}
+      ${articlesHtml || '<p class="panel">No items matched your feed or filter criteria.</p>'}
     </section>
   `;
 

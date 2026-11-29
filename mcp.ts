@@ -8,7 +8,6 @@
     * `extract_article` - fetch and extract a single public article as clean Markdown + metadata
 */
 
-import { parseFeed } from "@mikaelporttila/rss";
 import {
   type ArticleCache,
   type ExtractMode,
@@ -25,9 +24,12 @@ import {
 import {
   exportFeedAs,
   type FeedFormat,
+  parseAnyFeed,
+  parseFilterKeywords,
   processFeedWithDiagnostics,
 } from "./feed.ts";
 import { sanitizeForLog } from "./log-sanitize.ts";
+import { type AiTextGenerator, summarizeArticle } from "./summarize.ts";
 
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const MAX_MCP_REQUEST_BYTES = 64 * 1024;
@@ -37,6 +39,7 @@ export type McpContext = {
   signal: AbortSignal;
   egressOptions: FetchUrlOptions;
   articleCache?: ArticleCache;
+  summarizer?: AiTextGenerator;
   inFlight?: Map<string, Promise<string>>;
   structuredLogs?: boolean;
   serviceOrigin: string;
@@ -109,6 +112,21 @@ const MCP_TOOLS = [
           enum: ["article", "full"],
           description: "Extraction mode: main article (default) or full body.",
         },
+        summary: {
+          type: "boolean",
+          description:
+            "Prepend a cached 2–3 bullet AI TL;DR summary to each expanded article (default: false).",
+        },
+        include: {
+          type: "string",
+          description:
+            "Optional comma-separated keywords; keep only matching items.",
+        },
+        exclude: {
+          type: "string",
+          description:
+            "Optional comma-separated keywords; drop matching items.",
+        },
       },
       required: ["url"],
     },
@@ -136,6 +154,10 @@ const MCP_TOOLS = [
           type: "string",
           enum: ["article", "full"],
           description: "Extraction mode: main article (default) or full body.",
+        },
+        summary: {
+          type: "boolean",
+          description: "Include an AI-generated TL;DR bullet list (default: false).",
         },
       },
       required: ["url"],
@@ -214,6 +236,7 @@ const runTool = async (
       const images = parseBoolean(args.images, true);
       const links = parseBoolean(args.links, true);
       const mode = parseMode(args.mode);
+      const wantSummary = parseBoolean(args.summary, false);
       const fallbackStore: ArticleCache = ctx.articleCache ?? {
         getBytes: () => Promise.resolve(null),
         putBytes: () => Promise.resolve(),
@@ -226,14 +249,29 @@ const runTool = async (
         links,
         mode,
       });
+      const summary = wantSummary
+        ? await summarizeArticle(article.title, article.markdown, {
+          summarizer: ctx.summarizer,
+          store: fallbackStore,
+          structuredLogs: ctx.structuredLogs,
+        })
+        : null;
+      const outputText = summary
+        ? `**TL;DR**\n${summary.markdown}\n\n---\n\n${article.markdown}`
+        : article.markdown;
       const payload = {
         url: article.finalUrl,
         title: article.title,
+        byline: article.byline,
+        siteName: article.siteName,
+        leadImage: article.leadImage,
         wordCount: article.wordCount,
+        readingTimeMinutes: article.readingTimeMinutes,
         cacheStatus: article.cacheStatus,
+        ...(summary ? { summary: summary.markdown } : {}),
         markdown: article.markdown,
       };
-      return toolSuccess(article.markdown, payload);
+      return toolSuccess(outputText, payload);
     }
 
     if (name === "expand_feed") {
@@ -241,6 +279,13 @@ const runTool = async (
       const images = parseBoolean(args.images, true);
       const links = parseBoolean(args.links, true);
       const mode = parseMode(args.mode);
+      const wantSummary = parseBoolean(args.summary, false);
+      const include = parseFilterKeywords(
+        typeof args.include === "string" ? args.include : undefined,
+      );
+      const exclude = parseFilterKeywords(
+        typeof args.exclude === "string" ? args.exclude : undefined,
+      );
       const rawLimit = typeof args.limit === "number" ? args.limit : 5;
       const limit = Math.max(1, Math.min(15, Math.floor(rawLimit)));
 
@@ -253,7 +298,7 @@ const runTool = async (
         return toolError(`Feed URL returned HTTP ${response.status}`);
       }
       let rawText = await readCappedText(response, MAX_FEED_BYTES);
-      const contentType = response.headers.get("content-type") ?? "";
+      let contentType = response.headers.get("content-type") ?? "";
       let resolvedFeedUrl = finalUrl.href;
 
       if (looksLikeHtml(contentType, rawText)) {
@@ -275,10 +320,11 @@ const runTool = async (
           );
         }
         resolvedFeedUrl = feedRes.finalUrl.href;
+        contentType = feedRes.response.headers.get("content-type") ?? "";
         rawText = await readCappedText(feedRes.response, MAX_FEED_BYTES);
       }
 
-      const parsed = await parseFeed(rawText);
+      const parsed = await parseAnyFeed(rawText, contentType);
       const fallbackStore: ArticleCache = ctx.articleCache ?? {
         getBytes: () => Promise.resolve(null),
         putBytes: () => Promise.resolve(),
@@ -297,6 +343,11 @@ const runTool = async (
         {
           ...contentOptions,
           maxArticles: limit,
+          summary: wantSummary,
+          summarizer: ctx.summarizer,
+          filter: include.length > 0 || exclude.length > 0
+            ? { include, exclude }
+            : undefined,
         },
         fallbackStore,
       );
@@ -315,6 +366,8 @@ const runTool = async (
           expandedCount: diagnostics.expandedCount,
           cachedCount: diagnostics.cachedCount,
           skippedFullCount: diagnostics.skippedFullCount,
+          filteredOutCount: diagnostics.filteredOutCount,
+          summarizedCount: diagnostics.summarizedCount,
           fallbackCount: diagnostics.fallbackCount,
           durationMs: diagnostics.durationMs,
         },

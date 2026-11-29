@@ -161,7 +161,7 @@ export const index = (
         </div>
 
         <details class="options-disclosure">
-          <summary>Feed options (format, images, links, limit)</summary>
+          <summary>Feed options (format, AI TL;DR, keyword filters, images, links, limit)</summary>
           <div class="options-grid">
             <div class="field">
               <label for="opt-format">Output format</label>
@@ -199,6 +199,18 @@ export const index = (
                 <input type="checkbox" name="links" value="1" checked>
                 Keep inline links
               </label>
+              <label class="check-row">
+                <input type="checkbox" name="summary" value="1">
+                Prepend AI TL;DR bullets
+              </label>
+            </div>
+            <div class="field">
+              <label for="opt-include">Include keywords (optional)</label>
+              <input type="text" id="opt-include" name="include" placeholder="rust, cloudflare, wasm">
+            </div>
+            <div class="field">
+              <label for="opt-exclude">Exclude keywords (optional)</label>
+              <input type="text" id="opt-exclude" name="exclude" placeholder="sponsored, podcast, hiring">
             </div>
           </div>
         </details>

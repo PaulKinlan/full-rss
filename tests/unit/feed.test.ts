@@ -20,6 +20,7 @@ import {
   exportMarkdownFeed,
   MAX_CHANNEL_FIELD_CHARS,
   MAX_DOCUMENT_BYTES,
+  parseAnyFeed,
   processFeed,
   processFeedWithDiagnostics,
 } from "../../feed.ts";
@@ -870,6 +871,78 @@ test("processFeedWithDiagnostics fetches articles concurrently within bounded co
       false,
       "already-full article was not redundantly fetched",
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("parseAnyFeed parses JSON Feed 1.1 input and processFeedWithDiagnostics supports include/exclude/minWords filters + AI TL;DR", async () => {
+  const jsonFeedInput = JSON.stringify({
+    version: "https://jsonfeed.org/version/1.1",
+    title: "JSON Feed Input",
+    home_page_url: "https://example.com/",
+    items: [
+      {
+        id: "1",
+        url: "https://example.com/rust",
+        title: "Rust on Cloudflare Workers",
+        summary: "Short teaser",
+        date_published: "2026-11-29T10:00:00Z",
+        tags: ["rust", "workers"],
+      },
+      {
+        id: "2",
+        url: "https://example.com/sponsored",
+        title: "Sponsored: Buy Widgets",
+        summary: "Ad copy",
+        date_published: "2026-11-29T09:00:00Z",
+      },
+    ],
+  });
+
+  const parsed = await parseAnyFeed(jsonFeedInput, "application/feed+json");
+  assertEqual(parsed.title?.value, "JSON Feed Input", "parsed json feed title");
+  assertEqual(parsed.entries.length, 2, "parsed two entries");
+
+  const originalFetch = globalThis.fetch;
+  const fetched: string[] = [];
+  const longArticle = "<html><head><title>Rust on Cloudflare Workers</title></head><body><article>" +
+    "<p>" + "Rust compiles cleanly to WebAssembly for Cloudflare Workers edge runtimes. ".repeat(20) +
+    "</p><img src=\"https://example.com/hero.png\" alt=\"Rust\"></article></body></html>";
+  globalThis.fetch = ((input: string | URL | Request) => {
+    const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    fetched.push(u);
+    return Promise.resolve(new Response(longArticle, { status: 200 }));
+  }) as typeof globalThis.fetch;
+
+  const store = {
+    getBytes: () => Promise.resolve(null),
+    putBytes: () => Promise.resolve(),
+  };
+
+  try {
+    const { feed, diagnostics } = await processFeedWithDiagnostics(
+      parsed,
+      undefined,
+      {
+        resolveDns: () => Promise.resolve(["93.184.216.34"]),
+        filter: { include: ["rust"], exclude: ["sponsored"], minWords: 50 },
+        summary: true,
+        summarizer: {
+          generateSummary: async () => "- Rust compiles to WebAssembly.\n- Runs fast on Workers.",
+        },
+      },
+      store,
+    );
+    assertEqual(diagnostics.filteredOutCount, 1, "sponsored item excluded");
+    assertEqual(diagnostics.summarizedCount, 1, "rust article summarized");
+    assertEqual(feed.entries.length, 1, "only matching entry survives");
+    assertEqual(fetched.includes("https://example.com/sponsored"), false, "excluded item never fetched");
+    assertIncludes(diagnostics.items[0].expandedHtml, "<strong>TL;DR</strong>", "TL;DR prepended");
+    assertEqual(diagnostics.items[0].leadImage, "https://example.com/hero.png", "leadImage captured");
+
+    const outJson = JSON.parse(exportJsonFeed(feed));
+    assertEqual(outJson.items[0].image, "https://example.com/hero.png", "JSON Feed 1.1 carries leadImage");
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -28,6 +28,33 @@
       "id": "bd5eecc0fddc4e8ea42b753f4f3063b7"
     }
   ],
+  "ai": {
+    "binding": "AI"
+  },
+  "env": {
+    "test": {
+      "routes": [],
+      "kv_namespaces": [
+        {
+          "binding": "ARTICLE_CACHE",
+          "id": "bd5eecc0fddc4e8ea42b753f4f3063b7"
+        }
+      ],
+      "ratelimits": [
+        {
+          "name": "RATE_LIMITER",
+          "namespace_id": "1001",
+          "simple": {
+            "limit": 60,
+            "period": 60
+          }
+        }
+      ],
+      "vars": {
+        "FULL_RSS_SELF_HOSTS": "fullrss.dev,full-rss.kinlan-test.workers.dev"
+      }
+    }
+  },
   "ratelimits": [
     {
       "name": "RATE_LIMITER",

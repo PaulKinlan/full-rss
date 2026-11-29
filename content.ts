@@ -1,13 +1,11 @@
 /*
   content.ts - one article: fetch it, extract clean main content with Mozilla Readability (falling back to
-  semantic containers), convert it to Markdown, cache the gzipped Markdown in Cloudflare Workers KV, and
-  sanitize rendered HTML at the read boundary.
+  semantic containers), extract lightweight metadata (byline, siteName, leadImage, readingTimeMinutes),
+  convert to Markdown, cache gzipped derived payload in Cloudflare Workers KV, and sanitize rendered HTML
+  at the read boundary.
 
-  Nothing here knows about feeds or HTTP; the caller hands it a URL. Kept separate from feed.ts and
-  server.ts so a change to the cache or the transform cannot collide with a change to the RSS output or the
-  routing (full-rss-11b, the ADR full-rss-7d0).
-
-  We never cache the source HTML: we cache the Markdown we derived from it, gzipped.
+  Nothing here knows about feeds or HTTP; the caller hands it a URL (full-rss-11b, full-rss-7d0).
+  We never cache source HTML: we cache only derived Markdown + sanitized metadata strings, gzipped.
 */
 
 import crypto from "node:crypto";
@@ -67,6 +65,14 @@ export type FetchContentOptions = FetchUrlOptions & ExtractOptions & {
   structuredLogs?: boolean;
 };
 
+export type ExtractedArticlePayload = {
+  markdown: string;
+  title: string;
+  byline?: string;
+  siteName?: string;
+  leadImage?: string;
+};
+
 export type ArticleResult = {
   /** Sanitized HTML ready for RSS/Atom/JSON Feed or browser preview. */
   html: string;
@@ -74,16 +80,23 @@ export type ArticleResult = {
   markdown: string;
   /** Extracted article title (if present). */
   title: string;
+  /** Extracted article author/byline (if present). */
+  byline?: string;
+  /** Extracted site/publication name (if present). */
+  siteName?: string;
+  /** First safe absolute http(s) lead/hero image URL (if present and images enabled). */
+  leadImage?: string;
   /** Approximate word count of the extracted article. */
   wordCount: number;
+  /** Estimated reading time in minutes (~225 wpm). */
+  readingTimeMinutes: number;
   /** Whether this read was served from the KV article cache or fetched fresh. */
   cacheStatus: "HIT" | "MISS";
   /** Final URL after any redirects (or the requested URL on a cache hit). */
   finalUrl: string;
 };
 
-// The most article we will read, decompressed. An upstream that hands us a giant "article" is refused
-// here rather than buffered into memory (full-rss-apm).
+// The most article we will read, decompressed (full-rss-apm).
 const MAX_ARTICLE_BYTES = 5 * 1024 * 1024;
 
 export const sha256Hex = (value: string): string =>
@@ -126,7 +139,6 @@ export const resolveSafeUrl = (
   try {
     const parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
     if (!allowedSchemes.has(parsed.protocol.toLowerCase())) return null;
-    // Never carry credentials into rendered links or images.
     if (parsed.username !== "" || parsed.password !== "") return null;
     return parsed.href;
   } catch {
@@ -134,7 +146,6 @@ export const resolveSafeUrl = (
   }
 };
 
-/** Extract the first candidate URL from a responsive `srcset` attribute. */
 const firstSrcsetUrl = (srcset: string | undefined): string | null => {
   if (!srcset) return null;
   const first = srcset.split(",")[0]?.trim();
@@ -142,23 +153,49 @@ const firstSrcsetUrl = (srcset: string | undefined): string | null => {
   return first.split(/\s+/)[0] ?? null;
 };
 
-/** Normalize headings/titles for duplicate comparison (ignores punctuation, case, and whitespace). */
-const normalizeTitle = (value: string): string =>
+/** Strip common `<title>` site suffixes like "Post Title — Site Name" or "Post Title • Author". */
+const stripSiteSuffix = (title: string): string => {
+  const cleaned = title.replace(/\s+/g, " ").trim();
+  const match = cleaned.match(/^(.{12,}?)\s+(?:\u2022|\u2014|\u2013|\||::)\s+.+$/);
+  return match ? match[1].trim() : cleaned;
+};
+
+const normalizeTokens = (value: string): string[] =>
   value
     .toLowerCase()
     .replace(/[^a-z0-9\u00c0-\u024f]+/g, " ")
-    .trim();
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
 
-/** True when a document `<title>` is effectively the same as (or starts with) the feed item's title. */
+/**
+ * True when an extracted heading/title duplicates the feed item's title — handles exact matches,
+ * `"Post Title — Site Name"` suffixes, and minor headline edits via token overlap (Jaccard >= 0.72).
+ */
 const titlesMatch = (docTitle: string, itemTitle?: string): boolean => {
   if (!docTitle || !itemTitle) return false;
-  const normDoc = normalizeTitle(docTitle);
-  const normItem = normalizeTitle(itemTitle);
-  if (!normDoc || !normItem) return false;
-  if (normDoc === normItem) return true;
-  // Common "<Post Title> — <Site Name>" or "<Post Title> | <Site>" pattern.
-  if (normDoc.startsWith(`${normItem} `) && normItem.length >= 6) return true;
-  return false;
+  const docTokens = normalizeTokens(stripSiteSuffix(docTitle));
+  const itemTokens = normalizeTokens(itemTitle);
+  if (docTokens.length === 0 || itemTokens.length === 0) return false;
+
+  const docJoined = docTokens.join(" ");
+  const itemJoined = itemTokens.join(" ");
+  if (docJoined === itemJoined) return true;
+  if (
+    itemJoined.length >= 6 &&
+    (docJoined.startsWith(`${itemJoined} `) || itemJoined.startsWith(`${docJoined} `))
+  ) {
+    return true;
+  }
+
+  const docSet = new Set(docTokens);
+  const itemSet = new Set(itemTokens);
+  let overlap = 0;
+  for (const t of docSet) {
+    if (itemSet.has(t)) overlap++;
+  }
+  const union = docSet.size + itemSet.size - overlap;
+  return union > 0 && overlap / union >= 0.72;
 };
 
 /** Approximate word count from plain text or Markdown. */
@@ -173,6 +210,9 @@ export const countWords = (text: string): number => {
   if (!stripped) return 0;
   return stripped.split(/\s+/).filter(Boolean).length;
 };
+
+export const estimateReadingMinutes = (wordCount: number): number =>
+  wordCount <= 0 ? 0 : Math.max(1, Math.round(wordCount / 225));
 
 const BASE_ALLOWED_TAGS: readonly string[] = [
   ...new Set([
@@ -261,7 +301,6 @@ export const getSanitizeOptions = (
       },
     },
     exclusiveFilter: (frame) => {
-      // Never emit broken/scheme-less <img> elements (e.g. stripped javascript:/data:/relative src).
       if (frame.tag === "img" && !frame.attribs.src) return true;
       return false;
     },
@@ -302,13 +341,14 @@ const isTrackingPixel = (
   return false;
 };
 
+const SKIP_LINK_TEXT_RE = /^skip\s+to\s+(?:the\s+)?(?:main\s+)?(?:content|article|navigation|body)\b/i;
+
 /** Extract the title from a leading `# Heading` line of Markdown, if present. */
 export const extractMarkdownTitle = (markdown: string): string => {
   const match = markdown.match(/^\s*#\s+([^\n]+)/);
   return match ? match[1].trim() : "";
 };
 
-/** Strip a leading `# Heading` if it duplicates the feed item's title. */
 const deduplicateLeadingHeading = (
   markdown: string,
   itemTitle?: string,
@@ -322,28 +362,62 @@ const deduplicateLeadingHeading = (
   return markdown;
 };
 
-export const convertToMarkdown = (
+/** Extract clean Markdown plus lightweight article metadata (byline, siteName, leadImage). */
+export const extractArticleDetails = (
   html: string,
   options?: ExtractOptions,
-): string => {
+): ExtractedArticlePayload => {
   const allowImages = options?.images !== false;
   const allowLinks = options?.links !== false;
   const mode: ExtractMode = options?.mode ?? "article";
   const baseUrl = options?.baseUrl;
 
   const $ = load(html);
-  const htmlTitle = (
-    $('meta[property="og:title"]').attr("content") ||
-    $("title").first().text() ||
+  const rawOgTitle = ($('meta[property="og:title"]').attr("content") ?? "").trim();
+  const rawHtmlTitle = ($("title").first().text() ?? "").trim();
+  const htmlTitle = rawOgTitle || stripSiteSuffix(rawHtmlTitle) || rawHtmlTitle;
+  const metaAuthor = (
+    $('meta[name="author"]').attr("content") ||
+    $('meta[property="article:author"]').attr("content") ||
     ""
   ).trim();
+  const metaSiteName = (
+    $('meta[property="og:site_name"]').attr("content") || ""
+  ).trim();
+  const metaImage = allowImages
+    ? resolveSafeUrl(
+      $('meta[property="og:image"]').attr("content") ||
+        $('meta[name="twitter:image"]').attr("content"),
+      baseUrl,
+      HTTP_SCHEMES,
+    )
+    : null;
 
-  // Strip unambiguous non-content / unsafe chrome before Readability or full-body extraction.
+  // Strip non-content / unsafe chrome and accessibility skip-links before Readability runs.
   $(
-    "script, style, noscript, template, iframe, object, embed, input, button, select, textarea, nav, header, footer, [role='banner'], [role='navigation']",
+    "script, style, noscript, template, iframe, object, embed, input, button, select, textarea, nav, header, footer, [role='banner'], [role='navigation'], .skip-link, .skip-to-content, .skip-nav, .sr-only, .visually-hidden",
   ).remove();
 
-  // Promote lazy-loaded images, drop tracking pixels, and resolve relative image/link URLs.
+  $("a").each((_idx, el) => {
+    const anchor = $(el);
+    const href = (anchor.attr("href") ?? "").trim();
+    const text = anchor.text().trim();
+    if (href.startsWith("#") && SKIP_LINK_TEXT_RE.test(text)) {
+      anchor.remove();
+      return;
+    }
+    if (!allowLinks) {
+      anchor.removeAttr("href");
+      return;
+    }
+    const resolved = resolveSafeUrl(href, baseUrl, LINK_SCHEMES);
+    if (resolved == null) {
+      anchor.removeAttr("href");
+    } else {
+      anchor.attr("href", resolved);
+    }
+  });
+
   $("img").each((_idx, el) => {
     const img = $(el);
     if (!allowImages || isTrackingPixel(img.attr("width"), img.attr("height"))) {
@@ -369,24 +443,10 @@ export const convertToMarkdown = (
     img.attr("src", resolved);
   });
 
-  $("a").each((_idx, el) => {
-    const anchor = $(el);
-    if (!allowLinks) {
-      anchor.removeAttr("href");
-      return;
-    }
-    const rawHref = anchor.attr("href");
-    const resolved = resolveSafeUrl(rawHref, baseUrl, LINK_SCHEMES);
-    if (resolved == null) {
-      anchor.removeAttr("href");
-    } else {
-      anchor.attr("href", resolved);
-    }
-  });
-
-  // Extract main article content with Readability in "article" mode, with clean semantic fallbacks.
   let extractedHtml = "";
   let extractedTitle = htmlTitle;
+  let byline = metaAuthor || undefined;
+  let siteName = metaSiteName || undefined;
 
   if (mode === "article") {
     try {
@@ -399,11 +459,17 @@ export const convertToMarkdown = (
       if (parsed?.content && (parsed.textContent ?? "").trim().length > 0) {
         extractedHtml = parsed.content;
         if (parsed.title && parsed.title.trim() !== "") {
-          extractedTitle = parsed.title.trim();
+          extractedTitle = stripSiteSuffix(parsed.title.trim());
+        }
+        if (parsed.byline && parsed.byline.trim() !== "") {
+          byline = parsed.byline.trim().slice(0, 120);
+        }
+        if (parsed.siteName && parsed.siteName.trim() !== "") {
+          siteName = parsed.siteName.trim().slice(0, 120);
         }
       }
     } catch {
-      // Fall through cleanly to semantic selector extraction if Readability rejects malformed DOM.
+      // Fall back to semantic containers on malformed DOM.
     }
   }
 
@@ -416,6 +482,17 @@ export const convertToMarkdown = (
         : null) ||
       $("body").first().html() ||
       "";
+  }
+
+  let leadImage: string | undefined;
+  if (allowImages) {
+    const $ex = load(extractedHtml);
+    const firstImg = resolveSafeUrl(
+      $ex("img").first().attr("src"),
+      baseUrl,
+      HTTP_SCHEMES,
+    );
+    leadImage = firstImg ?? metaImage ?? undefined;
   }
 
   const turndown = new TurndownService({
@@ -539,7 +616,6 @@ export const convertToMarkdown = (
     },
   });
 
-  // Simple GFM table preservation so structured data survives Markdown round-tripping.
   turndown.addRule("gfm-table-cell", {
     filter: ["th", "td"],
     replacement: (content: string) =>
@@ -587,16 +663,69 @@ export const convertToMarkdown = (
     markdown = deduplicateLeadingHeading(markdown, options.itemTitle);
   }
 
-  return markdown.trim();
+  return {
+    markdown: markdown.trim(),
+    title: extractedTitle,
+    byline,
+    siteName,
+    leadImage,
+  };
 };
 
-/*
-  Decompress a cached article under the SAME byte budget the fetch was given (full-rss-sc4): the cache holds
-  gzip, and a cache entry is not trusted input - a few kilobytes of gzip can expand to gigabytes (a
-  decompression bomb), so an unbounded `.text()` here would undo the fetch-side cap. `Response` is just the
-  adapter that turns the cached bytes into a byte stream; nothing here touches the network.
-*/
-const decompressMarkdown = async (
+export const convertToMarkdown = (
+  html: string,
+  options?: ExtractOptions,
+): string => extractArticleDetails(html, options).markdown;
+
+type CachedArticleEnvelope = {
+  v: 3;
+  md: string;
+  title?: string;
+  byline?: string;
+  siteName?: string;
+  leadImage?: string;
+};
+
+const encodeCachedEnvelope = (payload: ExtractedArticlePayload): string =>
+  JSON.stringify({
+    v: 3,
+    md: payload.markdown,
+    ...(payload.title ? { title: payload.title } : {}),
+    ...(payload.byline ? { byline: payload.byline } : {}),
+    ...(payload.siteName ? { siteName: payload.siteName } : {}),
+    ...(payload.leadImage ? { leadImage: payload.leadImage } : {}),
+  } satisfies CachedArticleEnvelope);
+
+const decodeCachedEnvelope = (raw: string): ExtractedArticlePayload => {
+  if (raw.startsWith('{"v":3,')) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<CachedArticleEnvelope>;
+      if (parsed && parsed.v === 3 && typeof parsed.md === "string") {
+        return {
+          markdown: parsed.md,
+          title: typeof parsed.title === "string"
+            ? parsed.title
+            : extractMarkdownTitle(parsed.md),
+          byline: typeof parsed.byline === "string" ? parsed.byline : undefined,
+          siteName: typeof parsed.siteName === "string"
+            ? parsed.siteName
+            : undefined,
+          leadImage: typeof parsed.leadImage === "string"
+            ? resolveSafeUrl(parsed.leadImage, undefined, HTTP_SCHEMES) ?? undefined
+            : undefined,
+        };
+      }
+    } catch {
+      // Fall through to plain Markdown interpretation.
+    }
+  }
+  return {
+    markdown: raw,
+    title: extractMarkdownTitle(raw),
+  };
+};
+
+const decompressPayload = async (
   content: Uint8Array<ArrayBuffer>,
 ): Promise<string> =>
   await readCappedStream(
@@ -614,15 +743,6 @@ export const renderMarkdownToSafeHtml = async (
   return sanitizeArticleHtml(rendered, options);
 };
 
-/*
-  Concurrent expansions of the SAME article are one piece of work, not several. A feed that names one article
-  twice, or two requests for the same cold feed arriving together, otherwise run the whole pipeline - the
-  capped read, the extraction, the gzip, the KV write - once per caller, with every copy holding its own
-  multi-megabyte buffers at the same instant (full-rss-ca7, tm-no-singleflight-article-conversion).
-
-  The map stores the extracted Markdown string promise so callers wanting HTML vs Markdown (or with different
-  itemTitle deduplication) still coalesce into one upstream fetch and one KV write.
-*/
 const inFlightArticles = new Map<string, Promise<string>>();
 
 const policyIdentities = new WeakMap<object, number>();
@@ -638,11 +758,6 @@ const policyIdentity = (value: object | undefined): string => {
   return `${identity}`;
 };
 
-/*
-  Lazily initialized so Cloudflare Workers never invokes random UUID generation at module global scope
-  during startup. Only custom injected resolvers read this nonce; the default production resolver uses the
-  constant key `"default"` so cached entries stay shareable across restarts and Workers isolates.
-*/
 let processNonce: string | undefined;
 const getProcessNonce = (): string => (processNonce ??= crypto.randomUUID());
 
@@ -659,7 +774,6 @@ export const computePolicyKey = (options: FetchUrlOptions): string => {
   return `${origins}|${addresses}|` + resolverKey(options.resolveDns);
 };
 
-/** Cache variant key so `images=0`, `links=0`, and `mode=full` never collide in KV or single-flight. */
 export const computeExtractVariantKey = (options?: ExtractOptions): string => {
   const mode: ExtractMode = options?.mode ?? "article";
   const images = options?.images !== false ? "1" : "0";
@@ -687,7 +801,7 @@ export const computeArticleCacheKey = (
   const policyAndVariant = `${computePolicyKey(egressOptions)}|${
     computeExtractVariantKey(extractOptions)
   }`;
-  return `v2:${urlHash}:${sha256Hex(policyAndVariant)}`;
+  return `v3:${urlHash}:${sha256Hex(policyAndVariant)}`;
 };
 
 const compressText = async (text: string): Promise<Uint8Array<ArrayBuffer>> => {
@@ -719,8 +833,8 @@ const compressText = async (text: string): Promise<Uint8Array<ArrayBuffer>> => {
 };
 
 /**
- * Fetch, extract, cache, and sanitize a single article, returning both sanitized HTML and clean Markdown
- * along with cache hit/miss and word-count metadata.
+ * Fetch, extract, cache, and sanitize a single article, returning sanitized HTML, clean Markdown,
+ * reading time, byline/siteName/leadImage metadata, and cache status.
  */
 export const fetchArticle = async (
   url: string,
@@ -736,7 +850,6 @@ export const fetchArticle = async (
     signal: signal ?? options?.signal,
   };
 
-  // Validate before any network or cache access (full-rss-apm / full-rss-qxz).
   const target = await parseFetchableUrl(url, egressOptions);
 
   if (store == null) {
@@ -754,21 +867,26 @@ export const fetchArticle = async (
   const flightKey = singleFlightKey(urlHash, egressOptions, variantKey, store);
 
   const buildResult = async (
-    markdown: string,
+    rawEnvelope: string,
     cacheStatus: "HIT" | "MISS",
     finalUrl: string,
   ): Promise<ArticleResult> => {
-    const title = extractMarkdownTitle(markdown);
-    const html = await renderMarkdownToSafeHtml(markdown, {
+    const decoded = decodeCachedEnvelope(rawEnvelope);
+    const html = await renderMarkdownToSafeHtml(decoded.markdown, {
       images: extractOptions.images,
       links: extractOptions.links,
       itemTitle: options?.itemTitle,
     });
+    const wordCount = countWords(decoded.markdown);
     return {
       html,
-      markdown,
-      title,
-      wordCount: countWords(markdown),
+      markdown: decoded.markdown,
+      title: decoded.title || extractMarkdownTitle(decoded.markdown),
+      byline: decoded.byline,
+      siteName: decoded.siteName,
+      leadImage: extractOptions.images ? decoded.leadImage : undefined,
+      wordCount,
+      readingTimeMinutes: estimateReadingMinutes(wordCount),
       cacheStatus,
       finalUrl,
     };
@@ -776,8 +894,8 @@ export const fetchArticle = async (
 
   const inFlight = flightMap.get(flightKey);
   if (inFlight != null) {
-    const markdown = await inFlight;
-    return await buildResult(markdown, "MISS", target.href);
+    const envelope = await inFlight;
+    return await buildResult(envelope, "MISS", target.href);
   }
 
   const kvKey = computeArticleCacheKey(url, egressOptions, extractOptions);
@@ -793,15 +911,14 @@ export const fetchArticle = async (
   }
 
   if (cachedBytes != null) {
-    const markdown = await decompressMarkdown(cachedBytes);
-    return await buildResult(markdown, "HIT", target.href);
+    const rawEnvelope = await decompressPayload(cachedBytes);
+    return await buildResult(rawEnvelope, "HIT", target.href);
   }
 
-  // Re-check synchronously after the async KV lookup so concurrent misses coalesce cleanly.
   const raced = flightMap.get(flightKey);
   if (raced != null) {
-    const markdown = await raced;
-    return await buildResult(markdown, "MISS", target.href);
+    const envelope = await raced;
+    return await buildResult(envelope, "MISS", target.href);
   }
 
   let resolvedFinalUrl = target.href;
@@ -819,19 +936,19 @@ export const fetchArticle = async (
     }
 
     const rawHtml = await readCappedText(response, MAX_ARTICLE_BYTES);
-    const markdown = convertToMarkdown(rawHtml, {
+    const details = extractArticleDetails(rawHtml, {
       ...extractOptions,
       baseUrl: finalUrl.href,
     });
+    const serialized = encodeCachedEnvelope(details);
 
-    const compressed = await compressText(markdown);
+    const compressed = await compressText(serialized);
     logInfo(
       url,
       { compressedBytes: compressed.byteLength },
       options?.structuredLogs,
     );
 
-    // Cache failures must not lose an otherwise successfully converted article or become unhandled rejections.
     try {
       await store.putBytes(kvKey, compressed, ARTICLE_CACHE_TTL_SECONDS);
     } catch (e) {
@@ -841,14 +958,13 @@ export const fetchArticle = async (
       );
     }
 
-    // Round-trip through capped decompression to keep the exact same trust boundary as cache reads.
-    return await decompressMarkdown(compressed);
+    return await decompressPayload(compressed);
   })();
 
   flightMap.set(flightKey, expansion);
   try {
-    const markdown = await expansion;
-    return await buildResult(markdown, "MISS", resolvedFinalUrl);
+    const envelope = await expansion;
+    return await buildResult(envelope, "MISS", resolvedFinalUrl);
   } finally {
     flightMap.delete(flightKey);
   }

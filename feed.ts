@@ -1,21 +1,16 @@
 /*
-  feed.ts - the feed itself:
-    * `processFeed` / `processFeedWithDiagnostics` expands up to `maxArticles` emittable items concurrently
-      (bounded worker pool, smart skip for already-full content, per-item diagnostics) using `content.ts`.
-    * `exportFeed` (RSS 2.0), `exportAtomFeed` (Atom 1.0), `exportJsonFeed` (JSON Feed 1.1),
-      `exportMarkdownFeed` (Markdown digest), and `exportFeedAs` render a parsed feed under one shared set of
-      security and size invariants (`MAX_ITEMS`, `MAX_DOCUMENT_BYTES`, `MAX_CHANNEL_FIELD_CHARS`, shared HTML
-      sanitization, safe link/id filtering, and XML 1.0 character stripping).
-
-  Parsing the incoming XML document is deliberately NOT here: that happens at the HTTP boundary in
-  server.ts, which hands this module a parsed Feed (full-rss-11b, the ADR full-rss-7d0).
+  feed.ts - feed input parsing (RSS 1.0/2.0, Atom 1.0, and JSON Feed 1.0/1.1), bounded concurrent article
+  expansion with optional Workers AI TL;DR summaries, safe keyword/length filtering, per-item diagnostics,
+  and multi-format serialization (RSS 2.0, Atom 1.0, JSON Feed 1.1, and Markdown digest) under one shared
+  set of security and size invariants (`MAX_ITEMS`, `MAX_DOCUMENT_BYTES`, `MAX_CHANNEL_FIELD_CHARS`).
 */
 
 import { Rss } from "@feed/feed";
-import type { Feed } from "@mikaelporttila/rss";
+import { type Feed, parseFeed } from "@mikaelporttila/rss";
 import {
   type ArticleCache,
   countWords,
+  estimateReadingMinutes,
   fetchArticle,
   type FetchContentOptions,
   sanitizeArticleHtml,
@@ -23,12 +18,22 @@ import {
   sha256Hex,
 } from "./content.ts";
 import { sanitizeForLog } from "./log-sanitize.ts";
+import { type AiTextGenerator, summarizeArticle } from "./summarize.ts";
 
 export type FeedFormat = "rss" | "atom" | "json" | "md";
 
 export type ExportFeedOptions = SanitizePolicyOptions & {
   /** Optional canonical URL of this expanded feed (emitted as rel="self" / feed_url). */
   selfFeedUrl?: string;
+};
+
+export type FeedFilterOptions = {
+  /** Keep only items matching at least one keyword (case-insensitive substring). */
+  include?: string[];
+  /** Drop any item matching any keyword (case-insensitive substring). */
+  exclude?: string[];
+  /** Drop items whose final word count is below this threshold (0 = disabled). */
+  minWords?: number;
 };
 
 export type ProcessFeedOptions = FetchContentOptions & {
@@ -38,6 +43,12 @@ export type ProcessFeedOptions = FetchContentOptions & {
   concurrency?: number;
   /** Force expansion even when the feed item already appears to contain full article content. */
   force?: boolean;
+  /** Optional keyword & minimum-word-count filter rules. */
+  filter?: FeedFilterOptions;
+  /** Prepend a cached 2–3 bullet AI TL;DR summary per expanded article (requires `summarizer`). */
+  summary?: boolean;
+  /** Injectable AI summarizer (Cloudflare Workers AI in production). */
+  summarizer?: AiTextGenerator;
 };
 
 export type ItemExpansionStatus =
@@ -58,6 +69,9 @@ export type ItemDiagnostic = {
   reason?: string;
   originalWords: number;
   finalWords: number;
+  readingTimeMinutes: number;
+  leadImage?: string;
+  summaryHtml?: string;
   originalSummaryHtml: string;
   expandedHtml: string;
 };
@@ -69,6 +83,8 @@ export type FeedDiagnostics = {
   skippedFullCount: number;
   skippedLimitCount: number;
   fallbackCount: number;
+  filteredOutCount: number;
+  summarizedCount: number;
   originalTotalWords: number;
   finalTotalWords: number;
   durationMs: number;
@@ -85,13 +101,152 @@ export const MAX_ALLOWED_ARTICLES = 15;
 export const DEFAULT_CONCURRENCY = 4;
 const MAX_CONCURRENCY = 6;
 const FULL_CONTENT_MIN_CHARS = 1500;
+const MAX_FILTER_KEYWORDS = 10;
+const MAX_KEYWORD_LENGTH = 64;
 
-/*
-  Feed-supplied markup is untrusted input on its way to a reader: run every item and channel description
-  through the shared sanitize-html policy from content.ts at the single export boundary (full-rss-9vl,
-  full-rss-gab). Sanitization is idempotent under a fixed config, so already-sanitized expanded content is
-  unchanged by the second pass.
-*/
+/** Parse a comma-separated keyword list safely (bounded count & length, zero RegExp). */
+export const parseFilterKeywords = (raw: string | null | undefined): string[] => {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase().slice(0, MAX_KEYWORD_LENGTH))
+    .filter((s) => s.length > 0)
+    .slice(0, MAX_FILTER_KEYWORDS);
+};
+
+// Track extracted lead images per parsed entry without mutating library-typed fields.
+const entryLeadImages = new WeakMap<object, string>();
+
+/**
+ * Parse RSS 1.0/2.0, Atom 1.0, or JSON Feed 1.0/1.1 into the unified `Feed` representation.
+ */
+export const parseAnyFeed = async (
+  rawText: string,
+  contentType?: string | null,
+): Promise<Feed> => {
+  const ct = (contentType ?? "").toLowerCase();
+  const trimmed = rawText.trimStart();
+  const looksJson =
+    ct.includes("application/feed+json") ||
+    ct.includes("application/json") ||
+    trimmed.startsWith("{");
+
+  if (looksJson) {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      return await parseFeed(rawText);
+    }
+    const version = typeof parsed.version === "string" ? parsed.version : "";
+    if (
+      !version.startsWith("https://jsonfeed.org/version/") ||
+      !Array.isArray(parsed.items)
+    ) {
+      throw new Error("JSON document is not a valid JSON Feed 1.0/1.1");
+    }
+
+    const firstAuthor = Array.isArray(parsed.authors) &&
+        parsed.authors[0] &&
+        typeof parsed.authors[0] === "object"
+      ? (parsed.authors[0] as Record<string, unknown>)
+      : parsed.author && typeof parsed.author === "object"
+      ? (parsed.author as Record<string, unknown>)
+      : undefined;
+
+    const entries = parsed.items
+      .filter((it): it is Record<string, unknown> =>
+        it != null && typeof it === "object"
+      )
+      .map((item) => {
+        const itemAuthorObj = Array.isArray(item.authors) &&
+            item.authors[0] &&
+            typeof item.authors[0] === "object"
+          ? (item.authors[0] as Record<string, unknown>)
+          : item.author && typeof item.author === "object"
+          ? (item.author as Record<string, unknown>)
+          : undefined;
+        const rawUrl = typeof item.url === "string"
+          ? item.url
+          : typeof item.external_url === "string"
+          ? item.external_url
+          : undefined;
+        const pubRaw = typeof item.date_published === "string"
+          ? new Date(item.date_published)
+          : undefined;
+        const modRaw = typeof item.date_modified === "string"
+          ? new Date(item.date_modified)
+          : undefined;
+        const published = pubRaw && !Number.isNaN(pubRaw.getTime())
+          ? pubRaw
+          : undefined;
+        const updated = modRaw && !Number.isNaN(modRaw.getTime())
+          ? modRaw
+          : undefined;
+        const contentHtml = typeof item.content_html === "string"
+          ? item.content_html
+          : typeof item.content_text === "string"
+          ? `<p>${escapeXml(item.content_text).replace(/\n\n+/g, "</p><p>")}</p>`
+          : undefined;
+        const summary = typeof item.summary === "string" ? item.summary : undefined;
+        const entry: Feed["entries"][number] = {
+          id: typeof item.id === "string" ? item.id : rawUrl ?? "",
+          title: typeof item.title === "string"
+            ? { value: item.title }
+            : undefined,
+          description: summary ? { value: summary } : undefined,
+          content: contentHtml ? { value: contentHtml } : undefined,
+          links: rawUrl ? [{ href: rawUrl }] : [],
+          published,
+          updated,
+          author: itemAuthorObj
+            ? {
+              name: typeof itemAuthorObj.name === "string"
+                ? itemAuthorObj.name
+                : undefined,
+              uri: typeof itemAuthorObj.url === "string"
+                ? itemAuthorObj.url
+                : undefined,
+            }
+            : undefined,
+          categories: Array.isArray(item.tags)
+            ? item.tags
+              .filter((t): t is string => typeof t === "string")
+              .map((term) => ({ term }))
+            : [],
+        } as unknown as Feed["entries"][number];
+
+        if (typeof item.image === "string" && safeLink(item.image)) {
+          entryLeadImages.set(entry, item.image);
+        }
+        return entry;
+      });
+
+    const homeUrl = typeof parsed.home_page_url === "string"
+      ? parsed.home_page_url
+      : "";
+    return {
+      id: typeof parsed.feed_url === "string" ? parsed.feed_url : homeUrl,
+      title: { value: typeof parsed.title === "string" ? parsed.title : "" },
+      description: typeof parsed.description === "string"
+        ? parsed.description
+        : undefined,
+      links: homeUrl ? [homeUrl] : [],
+      author: firstAuthor
+        ? {
+          name: typeof firstAuthor.name === "string"
+            ? firstAuthor.name
+            : undefined,
+          uri: typeof firstAuthor.url === "string" ? firstAuthor.url : undefined,
+        }
+        : undefined,
+      entries,
+    } as unknown as Feed;
+  }
+
+  return await parseFeed(rawText);
+};
+
 const sanitizeFeedHtml = (
   html: string | undefined,
   options?: SanitizePolicyOptions,
@@ -111,7 +266,6 @@ const XML_ESCAPES: Record<string, string> = {
 export const escapeXml = (value: string): string =>
   value.replace(/[&<>"']/g, (char) => XML_ESCAPES[char] ?? char);
 
-// Deliberately names the forbidden control characters of XML 1.0's Char production (full-rss-7kn).
 const XML_ILLEGAL =
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDFFF]/gu;
 
@@ -121,9 +275,7 @@ export const stripXmlIllegal = (xml: string): string =>
 type ItemAuthor = { name?: string; email?: string };
 
 const itemAuthor = (author: ItemAuthor | undefined): string | undefined => {
-  if (author == null) {
-    return undefined;
-  }
+  if (author == null) return undefined;
   const email = (author.email || "").trim();
   const name = (author.name || "").trim();
   if (email === "") {
@@ -166,14 +318,12 @@ const schemeOf = (value: string): string | null => {
   }
 };
 
-/** A link this document may carry: http(s) exactly, otherwise nothing. */
 export const safeLink = (raw: string | undefined): string => {
   const value = (raw ?? "").trim();
   const scheme = schemeOf(value);
   return scheme === "http:" || scheme === "https:" ? value : "";
 };
 
-/** An identifier this document may carry: anything a consumer cannot be made to act on. */
 export const safeId = (raw: string | undefined): string => {
   const value = (raw ?? "").trim();
   return ACTIVE_SCHEMES.has(schemeOf(value) ?? "") ? "" : value;
@@ -193,6 +343,7 @@ type ItemMetadata = {
   authorName?: string;
   authorEmail?: string;
   categories: string[];
+  image?: string;
 };
 
 type ChannelArgs = {
@@ -222,9 +373,7 @@ class RssWithItemMetadata {
 
   build(): string {
     const xml = this.#rss.build();
-    if (this.#metadata.length === 0) {
-      return xml;
-    }
+    if (this.#metadata.length === 0) return xml;
 
     const parts = xml.split(ITEM_END);
     const itemCount = parts.length - 1;
@@ -250,20 +399,13 @@ class RssWithItemMetadata {
   }
 }
 
-/*
-  The single entry-selection predicate for both bounded loops (full-rss-2t8).
-*/
 const isEmittable = (entry: Feed["entries"][number]): boolean =>
   entry.title != null;
 
 const documentEncoder = new TextEncoder();
 
-/** Aggregate UTF-8 byte bound on any exported feed document (full-rss-nb7). */
 export const MAX_DOCUMENT_BYTES = 8 * 1024 * 1024;
-
-/** Per-field character cap on channel metadata to bound XML escape amplification (full-rss-s08). */
 export const MAX_CHANNEL_FIELD_CHARS = 131_072;
-
 const MAX_ITEMS = 200;
 
 const clampChannelText = (value: string): string => {
@@ -305,6 +447,7 @@ const normalizeFeed = (
     })),
   };
 
+  const allowImages = options?.images !== false;
   const items: { item: FeedItem; metadata: ItemMetadata }[] = [];
   for (const entry of feed.entries) {
     if (items.length >= MAX_ITEMS) break;
@@ -313,6 +456,7 @@ const normalizeFeed = (
     const content = sanitizeFeedHtml(entry.content?.value, options);
     const links = entry.links?.map((link) => link.href) || [];
     const date = entry.published || entry.updated || new Date();
+    const rawImg = allowImages ? entryLeadImages.get(entry) : undefined;
 
     items.push({
       item: {
@@ -331,6 +475,7 @@ const normalizeFeed = (
         authorName: (entry.author?.name ?? "").trim() || undefined,
         authorEmail: (entry.author?.email ?? "").trim() || undefined,
         categories: itemCategories(entry.categories),
+        image: rawImg ? safeLink(rawImg) || undefined : undefined,
       },
     });
   }
@@ -338,10 +483,6 @@ const normalizeFeed = (
   return { channel, items };
 };
 
-/**
- * Truncate any serialized document to the longest prefix of items fitting within MAX_DOCUMENT_BYTES.
- * Uses an exact byte walk on `delimiter` when provided, or binary search on `render(count)` otherwise.
- */
 const fitDocumentToBudget = (
   totalCount: number,
   render: (count: number) => string,
@@ -391,7 +532,6 @@ const fitDocumentToBudget = (
   return doc;
 };
 
-/** Export a parsed feed as RSS 2.0 XML (default format). */
 export const exportFeed = (
   feed: Feed,
   options?: ExportFeedOptions,
@@ -407,7 +547,6 @@ export const exportFeed = (
   return stripXmlIllegal(fitDocumentToBudget(items.length, render, ITEM_END));
 };
 
-/** Export a parsed feed as Atom 1.0 XML under the exact same bounds and sanitization policy. */
 export const exportAtomFeed = (
   feed: Feed,
   options?: ExportFeedOptions,
@@ -513,7 +652,6 @@ export const exportAtomFeed = (
   );
 };
 
-/** Export a parsed feed as JSON Feed 1.1 under the exact same bounds and sanitization policy. */
 export const exportJsonFeed = (
   feed: Feed,
   options?: ExportFeedOptions,
@@ -550,6 +688,7 @@ export const exportJsonFeed = (
             ? { content_html: item.description }
             : {}),
           ...(item.description ? { summary: item.description } : {}),
+          ...(metadata.image ? { image: metadata.image } : {}),
           date_published: item.updated.toISOString(),
           ...(itemAuthors ? { authors: itemAuthors } : {}),
           ...(metadata.categories.length > 0
@@ -586,7 +725,6 @@ const htmlToPlainMarkdown = (html: string): string =>
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
-/** Export a parsed feed as a clean Markdown digest (ideal for offline reading & LLM pipelines). */
 export const exportMarkdownFeed = (
   feed: Feed,
   options?: ExportFeedOptions,
@@ -631,7 +769,6 @@ export const FEED_CONTENT_TYPES: Record<FeedFormat, string> = {
   md: "text/markdown; charset=utf-8",
 };
 
-/** Export a parsed feed in the requested format along with its canonical Content-Type. */
 export const exportFeedAs = (
   feed: Feed,
   format: FeedFormat,
@@ -662,10 +799,6 @@ export const exportFeedAs = (
   }
 };
 
-/**
- * Compute a deterministic weak ETag for an exported feed document, stripping volatile build timestamps
- * so polling feed readers receive `304 Not Modified` when the underlying articles have not changed.
- */
 export const computeFeedEtag = (body: string, format: FeedFormat): string => {
   const canonical = format === "rss"
     ? body.replace(/<lastBuildDate>[^<]*<\/lastBuildDate>/g, "")
@@ -676,10 +809,6 @@ export const computeFeedEtag = (body: string, format: FeedFormat): string => {
 const TRUNCATION_TAIL_RE =
   /(\[\s*(?:\.\.\.|…)\s*\]|\.\.\.|…|\b(?:read|continue|keep)\s+reading\b|\bview\s+full\s+(?:post|article)\b)\s*$/i;
 
-/**
- * Detect whether an upstream feed item already carries substantial full content in `content:encoded` /
- * Atom `<content>`, so genuinely full-text feeds avoid redundant article fetches unless `force=1` is set.
- */
 export const isLikelyFullContent = (entry: Feed["entries"][number]): boolean => {
   const rawContent = entry.content?.value;
   if (!rawContent) return false;
@@ -710,9 +839,14 @@ const conciseReason = (err: unknown): string => {
   return safe.slice(0, 80);
 };
 
+const haystackMatchesAny = (haystack: string, keywords: readonly string[]): boolean => {
+  const lower = haystack.toLowerCase();
+  return keywords.some((kw) => kw.length > 0 && lower.includes(kw));
+};
+
 /*
-  Expand up to `maxArticles` emittable entries concurrently using a bounded worker pool, collecting per-item
-  and aggregate diagnostics while preserving feed order and fallback safety.
+  Expand up to `maxArticles` emittable entries concurrently using a bounded worker pool, applying
+  keyword/word-count filtering and optional AI TL;DR summaries while preserving feed order & fallback safety.
 */
 export const processFeedWithDiagnostics = async (
   feed: Feed,
@@ -724,6 +858,16 @@ export const processFeedWithDiagnostics = async (
   const maxArticles = clampLimit(options?.maxArticles);
   const concurrency = clampConcurrency(options?.concurrency);
   const force = options?.force === true;
+  const includeKeywords = (options?.filter?.include ?? [])
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean)
+    .slice(0, MAX_FILTER_KEYWORDS);
+  const excludeKeywords = (options?.filter?.exclude ?? [])
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean)
+    .slice(0, MAX_FILTER_KEYWORDS);
+  const minWords = Math.max(0, Math.floor(options?.filter?.minWords ?? 0));
+  const wantSummary = options?.summary === true && options?.summarizer != null;
 
   const sanitizeOpts: SanitizePolicyOptions = {
     images: options?.images !== false,
@@ -736,18 +880,31 @@ export const processFeedWithDiagnostics = async (
     diagIndex: number;
   };
 
-  const diagnosticsItems: ItemDiagnostic[] = [];
+  const entryDiagPairs: { entry: Feed["entries"][number]; diag: ItemDiagnostic }[] = [];
   const tasks: ExpandTask[] = [];
   let budgeted = 0;
+  let filteredOutCount = 0;
 
   for (const item of feed.entries) {
-    if (diagnosticsItems.length >= MAX_ITEMS) break;
+    if (entryDiagPairs.length >= MAX_ITEMS) break;
     if (!isEmittable(item)) continue;
 
     const title = item.title?.value || "";
+    const categories = itemCategories(item.categories);
+    const originalRawHtml = item.content?.value || item.description?.value || "";
+    const preSearchText = `${title} ${categories.join(" ")} ${originalRawHtml.replace(/<[^>]+>/g, " ")}`;
+
+    // Pre-filter `exclude` keywords before spending an article fetch slot.
+    if (
+      excludeKeywords.length > 0 &&
+      haystackMatchesAny(preSearchText, excludeKeywords)
+    ) {
+      filteredOutCount++;
+      continue;
+    }
+
     const rawLink = item.links?.[0]?.href;
     const link = safeLink(rawLink);
-    const originalRawHtml = item.content?.value || item.description?.value || "";
     const originalSummaryHtml = sanitizeFeedHtml(originalRawHtml, sanitizeOpts);
     const originalWords = countWords(originalSummaryHtml);
     const publishedDate = item.published || item.updated;
@@ -757,16 +914,18 @@ export const processFeedWithDiagnostics = async (
       link,
       published: publishedDate ? publishedDate.toISOString() : undefined,
       author: itemAuthor(item.author),
-      categories: itemCategories(item.categories),
+      categories,
       status: "skipped_no_link",
       originalWords,
       finalWords: originalWords,
+      readingTimeMinutes: estimateReadingMinutes(originalWords),
+      leadImage: entryLeadImages.get(item),
       originalSummaryHtml,
       expandedHtml: originalSummaryHtml,
     };
 
-    const diagIndex = diagnosticsItems.length;
-    diagnosticsItems.push(diag);
+    const diagIndex = entryDiagPairs.length;
+    entryDiagPairs.push({ entry: item, diag });
 
     if (item.links == null || item.links.length === 0 || rawLink == null) {
       diag.status = "skipped_no_link";
@@ -788,6 +947,7 @@ export const processFeedWithDiagnostics = async (
   }
 
   let cursor = 0;
+  let summarizedCount = 0;
   const workerCount = Math.min(concurrency, tasks.length);
 
   const runWorker = async (): Promise<void> => {
@@ -796,7 +956,7 @@ export const processFeedWithDiagnostics = async (
       const idx = cursor++;
       if (idx >= tasks.length) break;
       const { entry, url, diagIndex } = tasks[idx];
-      const diag = diagnosticsItems[diagIndex];
+      const diag = entryDiagPairs[diagIndex].diag;
 
       if (entry.content == null) {
         entry.content = {};
@@ -807,10 +967,41 @@ export const processFeedWithDiagnostics = async (
           ...options,
           itemTitle: diag.title,
         });
-        entry.content.value = result.html;
+        let finalHtml = result.html;
+
+        if (wantSummary && options?.summarizer) {
+          const summary = await summarizeArticle(
+            diag.title || result.title,
+            result.markdown,
+            {
+              summarizer: options.summarizer,
+              store,
+              structuredLogs: options?.structuredLogs,
+            },
+          );
+          if (summary) {
+            diag.summaryHtml = summary.html;
+            finalHtml = `${summary.html}\n${finalHtml}`;
+            summarizedCount++;
+          }
+        }
+
+        entry.content.value = finalHtml;
+        if (!diag.author && result.byline) {
+          diag.author = result.byline;
+          if (!entry.author) {
+            entry.author = { name: result.byline };
+          }
+        }
+        if (result.leadImage) {
+          diag.leadImage = result.leadImage;
+          entryLeadImages.set(entry, result.leadImage);
+        }
+
         diag.status = result.cacheStatus === "HIT" ? "cached" : "expanded";
-        diag.expandedHtml = result.html;
+        diag.expandedHtml = finalHtml;
         diag.finalWords = result.wordCount;
+        diag.readingTimeMinutes = result.readingTimeMinutes;
       } catch (e) {
         if (signal?.aborted) throw e;
         diag.status = "fallback";
@@ -836,6 +1027,44 @@ export const processFeedWithDiagnostics = async (
     await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
   }
 
+  // Apply post-expansion filters (`include`, `exclude` on expanded text, and `minWords`).
+  const hasFilters =
+    includeKeywords.length > 0 || excludeKeywords.length > 0 || minWords > 0;
+  const survivingEntries: Feed["entries"] = [];
+  const survivingDiags: ItemDiagnostic[] = [];
+
+  for (const { entry, diag } of entryDiagPairs) {
+    if (hasFilters) {
+      const fullText = `${diag.title} ${diag.categories.join(" ")} ${
+        diag.expandedHtml.replace(/<[^>]+>/g, " ")
+      }`;
+      if (
+        excludeKeywords.length > 0 &&
+        haystackMatchesAny(fullText, excludeKeywords)
+      ) {
+        filteredOutCount++;
+        continue;
+      }
+      if (
+        includeKeywords.length > 0 &&
+        !haystackMatchesAny(fullText, includeKeywords)
+      ) {
+        filteredOutCount++;
+        continue;
+      }
+      if (minWords > 0 && diag.finalWords < minWords) {
+        filteredOutCount++;
+        continue;
+      }
+    }
+    survivingEntries.push(entry);
+    survivingDiags.push(diag);
+  }
+
+  if (hasFilters) {
+    feed.entries = survivingEntries;
+  }
+
   let expandedCount = 0;
   let cachedCount = 0;
   let skippedFullCount = 0;
@@ -844,7 +1073,7 @@ export const processFeedWithDiagnostics = async (
   let originalTotalWords = 0;
   let finalTotalWords = 0;
 
-  for (const d of diagnosticsItems) {
+  for (const d of survivingDiags) {
     originalTotalWords += d.originalWords;
     finalTotalWords += d.finalWords;
     if (d.status === "expanded") expandedCount++;
@@ -857,21 +1086,22 @@ export const processFeedWithDiagnostics = async (
   return {
     feed,
     diagnostics: {
-      totalItems: diagnosticsItems.length,
+      totalItems: survivingDiags.length,
       expandedCount,
       cachedCount,
       skippedFullCount,
       skippedLimitCount,
       fallbackCount,
+      filteredOutCount,
+      summarizedCount,
       originalTotalWords,
       finalTotalWords,
       durationMs: Date.now() - startedAt,
-      items: diagnosticsItems,
+      items: survivingDiags,
     },
   };
 };
 
-/** Process the feed and attempt to fetch the full content of each article. */
 export const processFeed = async (
   feed: Feed,
   signal?: AbortSignal,

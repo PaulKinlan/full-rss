@@ -19,6 +19,7 @@ import {
 import {
   type ArticleCache,
   convertToMarkdown,
+  extractArticleDetails,
   fetchContent,
 } from "../../content.ts";
 
@@ -118,6 +119,45 @@ test("convertToMarkdown uses Readability to isolate main content, promote lazy i
   assertExcludes(md, "Copyright 2026");
   // Leading duplicate H1 matching itemTitle is deduplicated
   assert(!md.startsWith("# Deep Dive"), "duplicate leading H1 is omitted");
+});
+
+test("extractArticleDetails strips skip-links, extracts byline/siteName/leadImage, and fuzzy-deduplicates headline edits", () => {
+  const html = `<!doctype html>
+<html>
+<head>
+  <title>If you want failover to work, use it often • Benjamin Cane</title>
+  <meta name="author" content="Benjamin Cane">
+  <meta property="og:site_name" content="Ben's Notes">
+  <meta property="og:image" content="https://example.com/og-hero.jpg">
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to main content</a>
+  <a href="#content">Skip to content</a>
+  <article>
+    <h1>If you want failover to work, use it often • Benjamin Cane</h1>
+    <p>Failover systems only stay trustworthy when teams exercise them continuously in production environments.</p>
+    <p>Regular drills expose hidden assumptions before an actual outage occurs.</p>
+  </article>
+</body>
+</html>`;
+
+  const details = extractArticleDetails(html, {
+    baseUrl: "https://example.com/posts/failover",
+    itemTitle: "If you want failover to work well, use it often",
+  });
+  assertExcludes(details.markdown, "Skip to main content", "skip link removed");
+  assertExcludes(details.markdown, "Skip to content", "second skip link removed");
+  assert(
+    !details.markdown.startsWith("# If you want failover"),
+    "fuzzy-matching duplicate H1 with bullet site suffix is deduplicated",
+  );
+  assertEqual(details.byline, "Benjamin Cane", "byline extracted");
+  assertEqual(details.siteName, "Ben's Notes", "site name extracted");
+  assertEqual(
+    details.leadImage,
+    "https://example.com/og-hero.jpg",
+    "og:image fallback extracted as leadImage",
+  );
 });
 
 test("convertToMarkdown converts headings to markdown", () => {

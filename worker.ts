@@ -9,6 +9,7 @@
 import type { ArticleCache } from "./content.ts";
 import { sanitizeForLog } from "./log-sanitize.ts";
 import { handleRequest, validateSelfHostsConfig } from "./server.ts";
+import { createWorkersAiSummarizer } from "./summarize.ts";
 
 /** Wrap a Cloudflare KVNamespace in the platform-neutral ArticleCache interface. */
 export const createKvArticleCache = (kv: KVNamespace): ArticleCache => ({
@@ -51,6 +52,7 @@ export default {
         selfHosts: env.FULL_RSS_SELF_HOSTS,
         articleCache: createKvArticleCache(env.ARTICLE_CACHE),
         rateLimiter: env.RATE_LIMITER,
+        summarizer: createWorkersAiSummarizer(env.AI),
         // Per-request single-flight & DNS memo maps avoid sharing I/O promises across Worker requests.
         inFlight: new Map(),
         dnsCache: new Map(),
