@@ -1,12 +1,17 @@
 # Threat Model — full-rss
 
 full-rss is an HTTP service deployed on **Cloudflare Workers** (`worker.ts`,
-live at `https://fullrss.dev`) that takes a requester's `?url=`, fetches that
-RSS/Atom feed, fetches each article the feed links to, and returns a new RSS 2.0
-document whose items carry the full article content. It runs on Cloudflare
-Workers with `nodejs_compat`, Workers KV (`ARTICLE_CACHE`, namespace
-`full-rss-cache`) for gzipped article caching, and the Cloudflare Cache API
-(`caches.default`) for short-TTL expanded feed caching.
+live at `https://fullrss.dev`) that takes a requester's `?url=` (a direct
+RSS/Atom feed or a website URL for feed autodiscovery), fetches the feed,
+fetches up to 15 linked articles concurrently, and returns a clean, sanitized
+document in RSS 2.0, Atom 1.0, JSON Feed 1.1, Markdown, or interactive HTML
+preview (`/preview`), alongside single-article extraction (`/article`), OPML
+bulk conversion (`/opml`), feed autodiscovery (`/discover`), and a Streamable
+HTTP MCP endpoint (`/mcp`). It runs on Cloudflare Workers with `nodejs_compat`,
+Workers KV (`ARTICLE_CACHE`, namespace `full-rss-cache`) for 6-hour gzipped
+article caching, Cloudflare Cache API (`caches.default`) for 5-minute edge feed
+caching with `stale-while-revalidate`, and a Workers Rate Limiting binding
+(`RATE_LIMITER`, 60 req/60s per requester IP).
 
 This document records what the service trusts, what it refuses, and which
 residuals are accepted on purpose. The egress design lives in `egress.ts` and is
@@ -149,25 +154,36 @@ the fetch, as does an empty answer set. Fail-closed everywhere:
     private/RFC1918/loopback/link-local addresses as defense-in-depth beneath
     `egress.ts`'s application-layer 403 rejections.
 
-### Cloudflare Workers storage and request isolation
+### Cloudflare Workers storage, rate limiting, and request isolation
 
-- **Workers KV (`ARTICLE_CACHE`):** uses native `expirationTtl: 60` (matching
-  the 60-second TTL and KV's minimum TTL). Keys are fixed 132-byte ASCII strings
-  `v1:<sha256(url)>:<sha256(policyKey)>` (staying well under KV's 512-byte key
-  limit regardless of how many `FULL_RSS_SELF_HOSTS` are configured) while
-  preserving exact per-policy cache isolation. Payloads are gzipped Markdown
+- **Workers KV (`ARTICLE_CACHE`):** uses native `expirationTtl: 21600` (6 hours).
+  Keys are fixed 132-byte ASCII strings
+  `v2:<sha256(url)>:<sha256(policyKey|variantKey)>` (staying well under KV's
+  512-byte key limit regardless of how many `FULL_RSS_SELF_HOSTS` are
+  configured) while preserving exact per-policy AND per-extraction-variant
+  (`mode`, `images`, `links`) cache isolation. Payloads are gzipped Markdown
   (`<= 5 MiB` uncompressed, well under KV's 25 MiB value limit) and are
-  decompressed through `readCappedStream` and sanitized via `sanitize-html` on
-  every read.
+  decompressed through `readCappedStream` and sanitized via `sanitizeArticleHtml`
+  on every read.
 - **Cloudflare Cache API (`caches.default`):** when `FULL_RSS_SELF_HOSTS` is
-  explicitly configured, `server.ts` optionally caches `200 OK` expanded RSS 2.0
-  responses for 60 seconds via `ctx.waitUntil` under a synthetic key containing
-  both the normalized target URL and `sha256(policyKey)`. Cache lookup runs
-  **after** `parseFetchableUrl`, so invalid (`400`) and SSRF/self-blocked
-  (`403`) requests are always rejected before touching the cache. Note that
+  explicitly configured, `server.ts` optionally caches `200 OK` expanded feed
+  responses (`rss`, `atom`, `json`, `md`) for 5 minutes
+  (`public, max-age=300, stale-while-revalidate=600`) via `ctx.waitUntil` under
+  a synthetic `v2/feed` key containing the normalized target URL,
+  `sha256(policyKey)`, and extraction/format variant parameters. Cache lookup
+  runs **after** `parseFetchableUrl`, so invalid (`400`) and SSRF/self-blocked
+  (`403`) requests are always rejected before touching the cache. Conditional
+  `If-None-Match` checks run against weak ETags (`computeFeedEtag`) on both
+  cache hits and misses, returning `304 Not Modified` when unchanged. Note that
   `caches.default` is a documented no-op on `*.workers.dev` and activates
-  automatically when a custom domain/route is attached (and in local Miniflare
-  tests).
+  automatically on custom domains such as `fullrss.dev`.
+- **Cloudflare Rate Limiting (`RATE_LIMITER`):** applies a 60 requests / 60
+  seconds sliding limit per client IP (`cf-connecting-ip`) across all
+  outbound-fetching routes (`/?url=...`, `/preview?url=...`, `/article?url=...`,
+  `/discover?url=...`, and `POST /mcp`), answering `429 Too Many Requests` with
+  `Retry-After: 60` and hardened security headers before performing any DNS or
+  upstream fetch. Static/local routes (`/`, `/opml`, `/app.js`, `GET /mcp`) are
+  exempt.
 - **Per-request isolation:** `worker.ts` passes fresh per-request `inFlight` and
   `dnsCache` maps so active I/O promises (`fetch`, KV reads/writes) are never
   shared across different Worker requests, avoiding cross-request I/O context
@@ -235,26 +251,47 @@ not be seen.
 
 ## Content pipeline
 
-- `content.ts` converts fetched article HTML to markdown (cheerio + turndown,
-  dropping `script`/`style`/`iframe`/`nav`/`header`/`footer`/`img`/banner and
-  navigation roles, unwrapping links), renders it back with `marked`, and runs
-  it through `sanitize-html` defaults before it enters the feed. The KV cache
-  stores the gzipped markdown, never the source HTML. Only a **2xx** response is
-  converted and cached: a 4xx/5xx body is an error page, and caching it for the
-  TTL would serve an error to every later requester of that URL as if it were
-  the article (full-rss-qxz). A non-2xx expansion therefore fails, and the item
-  keeps the feed's own summary like any other expansion failure.
-- `feed.ts` sanitizes **feed-supplied** markup with the same `sanitize-html`
-  defaults at the single export boundary: every item's `content:encoded` and
-  `description`, and the channel's own `description` (`full-rss-gab`). The
-  channel blurb is a field readers render as HTML, so a publisher must not be
-  able to carry scripts, event handlers, `javascript:` URLs or iframes into a
-  reader through the channel while the same markup in an item would have been
-  stripped. Titles are **not** run through the sanitizer — on the channel or on
-  an item: a title is a text field, `escapeXml` is what makes it safe, and
-  sanitizing it would corrupt legitimate titles containing angle brackets.
-  Sanitization is idempotent under a fixed config, so expanded articles pass
-  through unchanged.
+- `content.ts` fetches each article through `guardedFetchWithUrl` (recovering
+  the final post-redirect URL for safe relative URL resolution), strips page
+  chrome (`script`, `style`, `noscript`, `template`, `iframe`, `object`,
+  `embed`, `input`, `nav`, `header`, `footer`, `banner`/`navigation` roles, and
+  1×1 tracking pixels), promotes lazy-loaded images (`data-src`, `data-original`,
+  `srcset`), resolves relative `<img>`/`<a>` URLs strictly to `http(s)` (or
+  `mailto:` for links) without credentials, isolates main article content via
+  `@mozilla/readability` over `linkedom/worker` (falling back to `<article>` /
+  `<main>` / `<body>`, or full body when `mode=full`), converts to Markdown with
+  `turndown` (fenced code blocks with language hints, GFM tables, optional
+  `images=0`/`links=0` stripping), renders back with `marked`, and runs the
+  result through the shared `sanitizeArticleHtml` allowlist (`getSanitizeOptions`).
+  `sanitizeArticleHtml` strictly permits only `http(s)` `<img>` (`src`, `alt`,
+  `title`, `width`, `height`, dropping any `<img>` lacking a valid absolute
+  `http(s)` `src`), `http(s)`/`mailto:` `<a href>` (or unwraps when `links=0`),
+  safe `language-*` classes on `<code>`, and standard semantic prose tags while
+  discarding `<script>`, `<iframe>`, `<style>`, `<svg>`, event handlers, and
+  active schemes. The KV cache stores only gzipped Markdown, never source HTML,
+  and only **2xx** responses are converted and cached (full-rss-qxz).
+- `discover.ts` performs website-to-feed autodiscovery strictly through
+  `guardedFetchWithUrl` + `readCappedText` (2 MiB cap), inspecting
+  `<link rel="alternate">` (and same-origin feed link hints as fallback) and
+  allowing only credential-free `http(s)` feed URLs. Any discovered feed URL is
+  re-validated through `guardedFetchWithUrl` before fetching.
+- `opml.ts` parses and rewrites OPML XML with zero network I/O under a strict
+  2 MiB input cap (`MAX_OPML_BYTES`), skipping non-`http(s)` schemes and
+  refusing to double-wrap URLs already pointing at this service's trusted origin.
+- `mcp.ts` exposes Streamable HTTP JSON-RPC 2.0 at `POST /mcp` (64 KiB request
+  body cap, `GET /mcp` capability metadata), routing all three tools
+  (`discover_feeds`, `expand_feed`, `extract_article`) through the same egress
+  guard, rate limiter, 30-second deadline, KV cache, and log sanitizer.
+- `feed.ts` sanitizes **feed-supplied** markup with the same shared
+  `sanitizeArticleHtml` policy at the single export boundary across all four
+  output formats (`exportFeed` RSS 2.0, `exportAtomFeed` Atom 1.0,
+  `exportJsonFeed` JSON Feed 1.1, and `exportMarkdownFeed` Markdown digest):
+  every item's `content` and `description`, and the channel's own `description`
+  (`full-rss-gab`). Titles are **not** run through the HTML sanitizer — XML
+  escaping (or JSON string serialization) is what makes them safe. Bounded
+  parallel fetching (`CONCURRENCY = 4`, configurable `limit` clamped to `1..15`,
+  default `10`) preserves the shared `isEmittable` entry-selection predicate
+  (`full-rss-2t8`) and per-request single-flight coalescing.
 - The same boundary **bounds the document's item count** at `MAX_ITEMS` (200,
   full-rss-l66): a feed with tens of thousands of entries may not turn unbounded
   entry count into unbounded per-item sanitization and build work. The bound
@@ -303,21 +340,21 @@ not be seen.
 
 ## HTTP responses
 
-Every rendered HTML page (home, errors, the 504 deadline retry page) is served
-with `default-src 'none'` CSP (one inline style allowed), `nosniff`,
+Every rendered HTML page (home, `/discover`, `/opml`, errors, the 504 deadline
+retry page) is served with
+`default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`
+(zero inline scripts; only the static same-origin progressive-enhancement script
+`/app.js` is permitted, and `/app.js` performs zero network calls), `nosniff`,
 `frame-ancestors 'none'`/`X-Frame-Options: DENY`, and
-`referrer-policy:
-no-referrer`. The feed itself is served as
-`application/rss+xml` with `default-src 'none'; frame-ancestors 'none'`,
-`nosniff`, `X-Frame-Options: DENY` and `referrer-policy: no-referrer`, so a
-browser that opens the feed directly cannot sniff or frame it either. The same
-policy covers the non-document responses: the `405` method rejection is
-`text/plain` with the HTML policy's `nosniff`, `X-Frame-Options: DENY`,
-`referrer-policy: no-referrer` and CSP, because it is a fixed string this
-service emits rather than something a client can influence (`full-rss-cl4` — it
-was the one bare `Response` with no headers at all). A whole-request 30-second
-deadline bounds the full feed+articles pipeline and renders the retry page on
-expiry.
+`referrer-policy: no-referrer`. Interactive reader/preview pages (`/preview`,
+`/article`) additionally allow `img-src https: http:` so sanitized publisher
+article images can render while `referrer-policy: no-referrer` prevents referrer
+leakage to publisher hosts. Feed, JSON, Markdown, OPML download, script, and MCP
+responses carry `default-src 'none'; frame-ancestors 'none'`, `nosniff`,
+`X-Frame-Options: DENY`, and `referrer-policy: no-referrer`. Non-document
+rejections (`405`, `429`) carry the same hardened headers. All network-fetching
+endpoints (`/?url=`, `/preview?url=`, `/article?url=`, `/discover?url=`, and
+`POST /mcp`) are bounded by the whole-request 30-second deadline.
 
 ## Accepted residuals
 
@@ -339,15 +376,17 @@ Known limits that are accepted deliberately:
    path, after decompression, so a poisoned or stale entry still passes the same
    allowlist before it reaches a reader (full-rss-sbu). The cache is therefore
    inside the trust boundary for availability and outside it for content policy.
-4. **`sanitize-html` defaults are the policy.** Content that needs tags outside
-   the default allowlist (e.g. images) is dropped rather than carried. This is
-   consistent between the expanded-article path and the fallback path.
-5. **No rate limiting per requester.** A requester can make the service fetch up
-   to 11 targets per request (the feed and 10 articles), and **each target may
-   take up to 5 redirect hops**, every hop re-validated and re-fetched — so up
-   to 66 outbound requests, plus a DNS lookup per hop, bounded in time and size
-   individually and by the request deadline overall (full-rss-sbu). Global
-   Cloudflare Workers platform limits (subrequests, CPU, memory) are the backstop.
+4. **Sanitized allowlist policy.** `sanitizeArticleHtml` permits semantic prose,
+   fenced code language classes (`^language-[a-z0-9_+-]+$`), `http(s)`/`mailto:`
+   links (unless `links=0`), and absolute `http(s)` images (unless `images=0`),
+   stripping active tags, event handlers, tracking pixels, and non-`http(s)`
+   schemes consistently across expanded articles and fallback markup.
+5. **Best-effort edge rate limiting.** `RATE_LIMITER` enforces 60 requests / 60
+   seconds per client IP (`cf-connecting-ip`) across all outbound-fetching
+   routes (up to 15 articles per feed request, up to 5 redirect hops per target,
+   all bounded individually and by the 30-second aggregate deadline). Cloudflare
+   rate-limiting counters are eventually consistent per edge location, with
+   global Workers subrequest/CPU/memory limits as the hard backstop.
 6. **Timeouts are best-effort bounds.** `AbortSignal` only cancels work that
    observes it; the 30-second request race in `server.ts` bounds even
    non-cancellable work (DNS, KV, parsing) for the response, though the losing

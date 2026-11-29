@@ -30,11 +30,19 @@ lib/turndown-worker.ts	tests/unit/content.test.ts tests/worker/worker.test.ts to
 # so it carries the single-egress row like every other one - the invariant is about where a fetch may appear,
 # not about what this file happens to contain today.
 log-sanitize.ts	tests/unit/log-sanitize.test.ts tools/single-egress.test.sh
-egress.ts	tests/unit/egress.test.ts tests/worker/egress-dns.test.ts tests/unit/content.test.ts tests/integration/server.test.ts tests/unit/feed.test.ts tools/single-egress.test.sh
+egress.ts	tests/unit/egress.test.ts tests/worker/egress-dns.test.ts tests/unit/content.test.ts tests/unit/discover.test.ts tests/integration/server.test.ts tests/unit/feed.test.ts tools/single-egress.test.sh
 content.ts	tests/unit/content.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
 feed.ts	tests/unit/feed.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
+discover.ts	tests/unit/discover.test.ts tests/integration/server.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
+opml.ts	tests/unit/opml.test.ts tests/integration/server.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
+mcp.ts	tests/unit/mcp.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
 server.ts	tests/integration/server.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
+templates/layout.ts	tests/unit/index_template.test.ts tests/integration/server.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
 templates/index.ts	tests/unit/index_template.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
+templates/preview.ts	tests/integration/server.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
+templates/article.ts	tests/worker/worker.test.ts tools/single-egress.test.sh
+templates/opml.ts	tests/integration/server.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
+templates/client.ts	tests/integration/server.test.ts tests/worker/worker.test.ts tools/single-egress.test.sh
 tests/asserts.ts	tests/unit/feed.test.ts tests/unit/content.test.ts tests/unit/egress.test.ts tests/unit/log-sanitize.test.ts tests/unit/index_template.test.ts tests/integration/server.test.ts tests/integration/worker-entry.test.ts
 
 # --- the gate itself is code, and it has its own suite -------------------------------------------------
@@ -61,8 +69,8 @@ tools/live-drive.test.sh	tools/live-drive.test.sh
 !tests/fixtures/**	# fixture data (served by tools/live-drive.sh over jsDelivr), not code any suite imports
 
 # --- a dependency or config change can invalidate any suite, so claim every suite ----------------------
-package.json	tests/unit/feed.test.ts tests/unit/content.test.ts tests/unit/egress.test.ts tests/unit/log-sanitize.test.ts tests/unit/index_template.test.ts tests/integration/server.test.ts tests/integration/worker-entry.test.ts tests/worker/egress-dns.test.ts tests/worker/worker.test.ts
-package-lock.json	tests/unit/feed.test.ts tests/unit/content.test.ts tests/unit/egress.test.ts tests/unit/log-sanitize.test.ts tests/unit/index_template.test.ts tests/integration/server.test.ts tests/integration/worker-entry.test.ts tests/worker/egress-dns.test.ts tests/worker/worker.test.ts
+package.json	tests/unit/feed.test.ts tests/unit/content.test.ts tests/unit/discover.test.ts tests/unit/opml.test.ts tests/unit/mcp.test.ts tests/unit/egress.test.ts tests/unit/log-sanitize.test.ts tests/unit/index_template.test.ts tests/integration/server.test.ts tests/integration/worker-entry.test.ts tests/worker/egress-dns.test.ts tests/worker/worker.test.ts
+package-lock.json	tests/unit/feed.test.ts tests/unit/content.test.ts tests/unit/discover.test.ts tests/unit/opml.test.ts tests/unit/mcp.test.ts tests/unit/egress.test.ts tests/unit/log-sanitize.test.ts tests/unit/index_template.test.ts tests/integration/server.test.ts tests/integration/worker-entry.test.ts tests/worker/egress-dns.test.ts tests/worker/worker.test.ts
 wrangler.jsonc	tests/worker/worker.test.ts tests/worker/egress-dns.test.ts tools/single-egress.test.sh
 tsconfig.json	tests/integration/server.test.ts tests/worker/worker.test.ts
 vitest.config.ts	tests/unit/feed.test.ts tests/integration/server.test.ts tests/worker/worker.test.ts

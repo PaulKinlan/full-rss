@@ -746,11 +746,14 @@ const assertAnswersFetchable = (host: string, answers: string[]): void => {
  * cases: a redirect without a Location header is returned as the final response, and the hop budget stops
  * redirect loops. Each hop gets its own deadline (FETCH_TIMEOUT_MS), so a slow upstream can no longer pin a
  * request forever (the factory's no-timeout finding).
+ *
+ * Returns both the final Response and the validated post-redirect URL so downstream HTML extractors and
+ * feed autodiscovery can resolve relative `src`/`href` URLs accurately even when `response.url` is empty.
  */
-export const guardedFetch = async (
+export const guardedFetchWithUrl = async (
   url: URL | string,
   options?: FetchUrlOptions,
-): Promise<Response> => {
+): Promise<{ response: Response; finalUrl: URL }> => {
   // A caller may construct or mutate a URL itself; URL objects are not proof of prior validation.
   const target = await parseFetchableUrl(
     typeof url === "string" ? url : url.href,
@@ -771,11 +774,11 @@ export const guardedFetch = async (
       signal,
     });
     if (REDIRECT_STATUSES.has(response.status) === false) {
-      return response;
+      return { response, finalUrl: current };
     }
     const location = response.headers.get("location");
     if (location == null) {
-      return response;
+      return { response, finalUrl: current };
     }
     await response.body?.cancel();
 
@@ -793,6 +796,12 @@ export const guardedFetch = async (
     current = await parseFetchableUrl(next.href, options);
   }
 };
+
+/** Fetch a validated URL and return the final Response. See `guardedFetchWithUrl`. */
+export const guardedFetch = async (
+  url: URL | string,
+  options?: FetchUrlOptions,
+): Promise<Response> => (await guardedFetchWithUrl(url, options)).response;
 
 /**
  * Read a byte stream as text, refusing to buffer more than maxBytes of it. The factory's unbounded-buffering

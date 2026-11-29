@@ -97,8 +97,8 @@ const assertHtmlHeaders = (res: Response): void => {
   );
   assertEqual(
     res.headers.get("content-security-policy"),
-    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-    "restrictive CSP with working local form and inline style",
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "restrictive CSP with working local form, inline style, and same-origin script",
   );
   assertHardenedHeaders(res);
 };
@@ -623,4 +623,154 @@ test("an article that cannot be enriched does not remove its item from the feed"
       );
     },
   );
+});
+
+test("supports HEAD, ETag, and 304 Not Modified on feed responses", async () => {
+  await withStubbedFetch(
+    () => new Response(FEED_WITHOUT_LINKS, { status: 200 }),
+    async () => {
+      const first = await get("?url=https://example.com/feed.xml");
+      assertEqual(first.status, 200, "initial GET status");
+      const etag = first.headers.get("etag");
+      assert(Boolean(etag), "feed carries an ETag header");
+
+      const head = await handleRequest(
+        new Request("http://localhost/?url=https://example.com/feed.xml", {
+          method: "HEAD",
+        }),
+        { resolveDns: PUBLIC_DNS },
+      );
+      assertEqual(head.status, 200, "HEAD status");
+      assertEqual(await head.text(), "", "HEAD returns empty body");
+      assertEqual(head.headers.get("etag"), etag, "HEAD carries identical ETag");
+
+      const notMod = await handleRequest(
+        new Request("http://localhost/?url=https://example.com/feed.xml", {
+          headers: { "if-none-match": etag! },
+        }),
+        { resolveDns: PUBLIC_DNS },
+      );
+      assertEqual(notMod.status, 304, "matching If-None-Match returns 304");
+      assertEqual(await notMod.text(), "", "304 returns empty body");
+      assertHardenedHeaders(notMod);
+    },
+  );
+});
+
+test("supports multi-format output: atom, json (JSON Feed 1.1), and md", async () => {
+  await withStubbedFetch(
+    () => new Response(FEED_WITHOUT_LINKS, { status: 200 }),
+    async () => {
+      const atomRes = await get("?url=https://example.com/feed.xml&format=atom");
+      assertEqual(atomRes.status, 200, "atom status");
+      assertIncludes(
+        atomRes.headers.get("content-type") ?? "",
+        "application/atom+xml",
+        "atom content-type",
+      );
+      assertIncludes(await atomRes.text(), '<feed xmlns="http://www.w3.org/2005/Atom">');
+
+      const jsonRes = await get("?url=https://example.com/feed.xml&format=json");
+      assertEqual(jsonRes.status, 200, "json status");
+      assertIncludes(
+        jsonRes.headers.get("content-type") ?? "",
+        "application/feed+json",
+        "json feed content-type",
+      );
+      const parsed = JSON.parse(await jsonRes.text());
+      assertEqual(parsed.version, "https://jsonfeed.org/version/1.1", "json feed version");
+      assertEqual(parsed.title, "No Links", "json feed title");
+      assertEqual(parsed.items.length, 1, "json feed item count");
+
+      const mdRes = await get("?url=https://example.com/feed.xml&format=md");
+      assertEqual(mdRes.status, 200, "md status");
+      assertIncludes(
+        mdRes.headers.get("content-type") ?? "",
+        "text/markdown",
+        "markdown content-type",
+      );
+      assertIncludes(await mdRes.text(), "# No Links");
+    },
+  );
+});
+
+test("auto-discovers feed from a website homepage URL on / and /preview", async () => {
+  const siteHtml = `<!doctype html><html><head><title>Site</title>
+    <link rel="alternate" type="application/rss+xml" title="Site RSS" href="/rss.xml">
+  </head><body><h1>Welcome</h1></body></html>`;
+  await withStubbedFetch(
+    (url) => {
+      if (url === "https://example.com/") {
+        return new Response(siteHtml, {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      if (url === "https://example.com/rss.xml") {
+        return new Response(FEED_WITHOUT_LINKS, {
+          status: 200,
+          headers: { "content-type": "application/rss+xml" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+    async () => {
+      const feedRes = await get("?url=https://example.com/");
+      assertEqual(feedRes.status, 200, "auto-discovered feed returns 200");
+      assertEqual(
+        feedRes.headers.get("content-type"),
+        "application/rss+xml",
+        "auto-discovered content-type",
+      );
+      assertIncludes(await feedRes.text(), "<title>No Links</title>");
+
+      const previewRes = await handleRequest(
+        new Request("http://localhost/preview?url=https://example.com/"),
+        { resolveDns: PUBLIC_DNS },
+      );
+      assertEqual(previewRes.status, 200, "preview status");
+      assertIncludes(
+        previewRes.headers.get("content-security-policy") ?? "",
+        "img-src https: http:",
+        "preview allows sanitized publisher images",
+      );
+      const previewHtml = await previewRes.text();
+      assertIncludes(previewHtml, "Auto-discovered feed");
+      assertIncludes(previewHtml, "No Links");
+    },
+  );
+});
+
+test("serves /app.js, /opml GET & POST, and enforces rate limits with 429", async () => {
+  const jsRes = await handleRequest(new Request("http://localhost/app.js"));
+  assertEqual(jsRes.status, 200, "/app.js status");
+  assertIncludes(jsRes.headers.get("content-type") ?? "", "text/javascript");
+  assertHardenedHeaders(jsRes);
+
+  const opmlGet = await handleRequest(new Request("http://localhost/opml"));
+  assertEqual(opmlGet.status, 200, "GET /opml status");
+  assertHtmlHeaders(opmlGet);
+
+  const sampleOpml = `<?xml version="1.0"?><opml version="2.0"><body><outline text="Blog" xmlUrl="https://example.com/feed.xml"/></body></opml>`;
+  const opmlPost = await handleRequest(
+    new Request("http://localhost/opml", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ opml: sampleOpml, format: "json" }).toString(),
+    }),
+    { selfHosts: "fullrss.dev" },
+  );
+  assertEqual(opmlPost.status, 200, "POST /opml status");
+  assertIncludes(
+    await opmlPost.text(),
+    "https://fullrss.dev/?url=https%3A%2F%2Fexample.com%2Ffeed.xml&amp;format=json",
+    "OPML xmlUrl rewritten with trusted service origin",
+  );
+
+  const limited = await get("?url=https://example.com/feed.xml", {
+    rateLimiter: { limit: () => Promise.resolve({ success: false }) },
+  });
+  assertEqual(limited.status, 429, "rate limiter returns 429");
+  assertEqual(limited.headers.get("retry-after"), "60", "retry-after header");
+  assertHardenedHeaders(limited);
 });

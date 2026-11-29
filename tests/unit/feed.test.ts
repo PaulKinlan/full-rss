@@ -13,10 +13,15 @@ import {
 } from "../asserts.ts";
 import { parseFeed } from "@mikaelporttila/rss";
 import {
+  computeFeedEtag,
+  exportAtomFeed,
   exportFeed,
+  exportJsonFeed,
+  exportMarkdownFeed,
   MAX_CHANNEL_FIELD_CHARS,
   MAX_DOCUMENT_BYTES,
   processFeed,
+  processFeedWithDiagnostics,
 } from "../../feed.ts";
 
 const RSS = `<?xml version="1.0" encoding="UTF-8"?>
@@ -766,4 +771,106 @@ test("every feed-supplied channel field is clamped, with no split surrogate", as
     "a feed with every channel field pathological is under the budget",
   );
   assertExcludes(xml, "tail", "the astral tail past the cut is dropped whole");
+});
+
+test("exportAtomFeed, exportJsonFeed, and exportMarkdownFeed preserve metadata and sanitize unsafe markup", async () => {
+  const parsed = await parseFeed(RSS_WITH_UNSAFE_CONTENT);
+
+  const atom = exportAtomFeed(parsed, {
+    selfFeedUrl: "https://fullrss.dev/?url=https%3A%2F%2Fexample.com%2Ffeed.xml&format=atom",
+  });
+  assertIncludes(atom, '<feed xmlns="http://www.w3.org/2005/Atom">');
+  assertIncludes(atom, "<title>Unsafe Post</title>");
+  assertExcludes(atom, "javascript:");
+  assertExcludes(atom, "onerror");
+  assertExcludes(atom, "<script");
+
+  const jsonStr = exportJsonFeed(parsed, {
+    selfFeedUrl: "https://fullrss.dev/?url=https%3A%2F%2Fexample.com%2Ffeed.xml&format=json",
+  });
+  const json = JSON.parse(jsonStr);
+  assertEqual(json.version, "https://jsonfeed.org/version/1.1", "json feed version");
+  assertEqual(json.items.length, 1, "json feed item count");
+  assertExcludes(json.items[0].content_html, "onerror");
+  assertExcludes(json.items[0].content_html, "javascript:");
+
+  const md = exportMarkdownFeed(parsed);
+  assertIncludes(md, "# Unsafe Feed");
+  assertIncludes(md, "## Unsafe Post");
+  assertExcludes(md, "alert(1)");
+
+  // ETag ignores volatile <lastBuildDate> in RSS 2.0
+  const rssA = exportFeed(await parseFeed(RSS));
+  const rssB = rssA.replace(
+    /<lastBuildDate>[^<]*<\/lastBuildDate>/,
+    "<lastBuildDate>Tue, 07 Oct 2025 12:00:00 GMT</lastBuildDate>",
+  );
+  assertEqual(
+    computeFeedEtag(rssA, "rss"),
+    computeFeedEtag(rssB, "rss"),
+    "ETag is stable across build timestamps",
+  );
+});
+
+test("processFeedWithDiagnostics fetches articles concurrently within bounded concurrency and smart-skips already-full items", async () => {
+  const longBody = "<p>" + "Full article paragraph sentence. ".repeat(60) + "</p>";
+  const mixedFeed = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Concurrent</title>
+    <link>https://example.com/</link>
+    <item><title>Already Full</title><link>https://example.com/full</link><guid>full</guid><content:encoded><![CDATA[${longBody}]]></content:encoded></item>
+    <item><title>One</title><link>https://example.com/1</link><guid>1</guid><description>Short</description></item>
+    <item><title>Two</title><link>https://example.com/2</link><guid>2</guid><description>Short</description></item>
+    <item><title>Three</title><link>https://example.com/3</link><guid>3</guid><description>Short</description></item>
+  </channel>
+</rss>`;
+
+  const originalFetch = globalThis.fetch;
+  let active = 0;
+  let maxConcurrent = 0;
+  const fetched: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === "string"
+      ? input
+      : input instanceof URL
+      ? input.href
+      : input.url;
+    fetched.push(url);
+    active++;
+    if (active > maxConcurrent) maxConcurrent = active;
+    await new Promise((r) => setTimeout(r, 15));
+    active--;
+    return new Response(
+      `<!doctype html><html><head><title>Expanded</title></head><body><article><p>Expanded body text for ${url}.</p></article></body></html>`,
+      { status: 200 },
+    );
+  }) as typeof globalThis.fetch;
+
+  const store = {
+    getBytes: () => Promise.resolve(null),
+    putBytes: () => Promise.resolve(),
+  };
+
+  try {
+    const { diagnostics } = await processFeedWithDiagnostics(
+      await parseFeed(mixedFeed),
+      undefined,
+      {
+        resolveDns: () => Promise.resolve(["93.184.216.34"]),
+        concurrency: 3,
+      },
+      store,
+    );
+    assertEqual(diagnostics.skippedFullCount, 1, "already-full item skipped");
+    assertEqual(diagnostics.expandedCount, 3, "3 summary items expanded");
+    assert(maxConcurrent >= 2, `expected concurrent fetches, peak was ${maxConcurrent}`);
+    assertEqual(
+      fetched.includes("https://example.com/full"),
+      false,
+      "already-full article was not redundantly fetched",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

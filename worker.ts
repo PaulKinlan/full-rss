@@ -50,6 +50,7 @@ export default {
       return await handleRequest(request, {
         selfHosts: env.FULL_RSS_SELF_HOSTS,
         articleCache: createKvArticleCache(env.ARTICLE_CACHE),
+        rateLimiter: env.RATE_LIMITER,
         // Per-request single-flight & DNS memo maps avoid sharing I/O promises across Worker requests.
         inFlight: new Map(),
         dnsCache: new Map(),

@@ -7,6 +7,7 @@ import {
 } from "cloudflare:test";
 import worker, { createKvArticleCache } from "../../worker.ts";
 import {
+  computeArticleCacheKey,
   computePolicyKey,
   convertToMarkdown,
   fetchContent,
@@ -136,7 +137,7 @@ function assertHardenedHeaders(res: Response): void {
 function assertHtmlHeaders(res: Response): void {
   expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
   expect(res.headers.get("content-security-policy")).toBe(
-    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   );
   assertHardenedHeaders(res);
 }
@@ -401,11 +402,16 @@ describe("Cloudflare Worker SSRF & egress protections", () => {
 });
 
 describe("Feed expansion, Markdown/HTML extraction, KV cache, and Cache API", () => {
-  it("converts article HTML to clean Markdown dropping chrome and unwrapping links", () => {
-    const md = convertToMarkdown(ARTICLE_HTML);
+  it("converts article HTML to clean Markdown dropping chrome while preserving safe links & images (and supports opt-out)", () => {
+    const md = convertToMarkdown(ARTICLE_HTML, {
+      baseUrl: "https://example.com/posts/first",
+    });
     expect(md.startsWith("# Expanded Article Title\n\n")).toBe(true);
     expect(md).toContain("Section Heading");
-    expect(md).toContain("Hello world from **Cloudflare Workers**.");
+    expect(md).toContain(
+      "Hello [world](https://example.com/other) from **Cloudflare Workers**.",
+    );
+    expect(md).toContain("![hero](https://example.com/hero.png)");
     for (
       const dropped of [
         "Site Banner",
@@ -413,13 +419,19 @@ describe("Feed expansion, Markdown/HTML extraction, KV cache, and Cache API", ()
         "Copyright footer",
         "alert('xss')",
         "color: red",
-        "https://example.com/other",
-        "https://example.com/hero.png",
         "evil.example",
       ]
     ) {
       expect(md).not.toContain(dropped);
     }
+
+    const stripped = convertToMarkdown(ARTICLE_HTML, {
+      images: false,
+      links: false,
+    });
+    expect(stripped).toContain("Hello world from **Cloudflare Workers**.");
+    expect(stripped).not.toContain("https://example.com/other");
+    expect(stripped).not.toContain("https://example.com/hero.png");
   });
 
   it("expands RSS 2.0 feeds end-to-end, caches articles in KV, sanitizes HTML, and blocks second-order SSRF", async () => {
@@ -475,9 +487,14 @@ describe("Feed expansion, Markdown/HTML extraction, KV cache, and Cache API", ()
         // Channel description sanitized (no <script>)
         expect(xml1).not.toContain("alert(1)");
         expect(xml1).toContain("&lt;p&gt;Channel blurb&lt;/p&gt;");
-        // First post expanded from HTML -> Markdown -> sanitized HTML
+        // First post expanded from HTML -> Markdown -> sanitized HTML (preserving safe link & image)
         expect(xml1).toContain("Expanded Article Title");
-        expect(xml1).toContain("Hello world from &lt;strong&gt;Cloudflare Workers&lt;/strong&gt;.");
+        expect(xml1).toContain(
+          "Hello &lt;a href=&quot;https://example.com/other&quot;&gt;world&lt;/a&gt; from &lt;strong&gt;Cloudflare Workers&lt;/strong&gt;.",
+        );
+        expect(xml1).toContain(
+          "&lt;img src=&quot;https://example.com/hero.png&quot; alt=&quot;hero&quot;",
+        );
         expect(xml1).toContain("<author>ada@example.com (Ada Lovelace)</author>");
         expect(xml1).toContain("<category>web</category>");
         // Chrome & XSS stripped from expanded article
@@ -561,7 +578,9 @@ describe("Feed expansion, Markdown/HTML extraction, KV cache, and Cache API", ()
         const res1 = await invokeWorker(new Request(reqUrl));
         expect(res1.status).toBe(200);
         expect(res1.headers.get("content-type")).toBe("application/rss+xml");
-        expect(res1.headers.get("cache-control")).toBe("public, max-age=60");
+        expect(res1.headers.get("cache-control")).toBe(
+          "public, max-age=300, stale-while-revalidate=600",
+        );
         assertHardenedHeaders(res1);
         const xml1 = await res1.text();
         expect(xml1).toContain("<title>Atom Feed</title>");
@@ -596,9 +615,7 @@ describe("Feed expansion, Markdown/HTML extraction, KV cache, and Cache API", ()
     );
     const targetUrl = "https://example.com/bomb";
     const options = { resolveDns: () => Promise.resolve([PUBLIC_IP]) };
-    const kvKey = `v1:${sha256Hex(targetUrl)}:${
-      sha256Hex(computePolicyKey(options))
-    }`;
+    const kvKey = computeArticleCacheKey(targetUrl, options);
     await env.ARTICLE_CACHE.put(kvKey, bomb, { expirationTtl: 60 });
 
     await expect(
@@ -766,5 +783,138 @@ describe("Feed expansion, Markdown/HTML extraction, KV cache, and Cache API", ()
       console.log = origLog;
       console.error = origError;
     }
+  });
+
+  it("supports /preview, /article, /discover, /opml, /mcp, HEAD, and ETag 304 in workerd", async () => {
+    const siteHtml = `<!doctype html><html><head><title>Demo Site</title>
+      <link rel="alternate" type="application/rss+xml" title="Demo RSS" href="/rss.xml">
+      <link rel="alternate" type="application/atom+xml" title="Demo Atom" href="/atom.xml">
+    </head><body><p>Homepage</p></body></html>`;
+
+    await withStubbedFetch(
+      (url) => {
+        const u = new URL(url);
+        if (u.hostname === "cloudflare-dns.com") {
+          return dohAnswer(
+            u.searchParams.get("name")!,
+            u.searchParams.get("type")!,
+          );
+        }
+        if (url === "https://example.com/") {
+          return new Response(siteHtml, {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          });
+        }
+        if (url === "https://example.com/posts/first") {
+          return new Response(ARTICLE_HTML, {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          });
+        }
+        if (url === "https://example.com/atom.xml") {
+          return new Response(ATOM_FEED, { status: 200 });
+        }
+        if (url === "https://example.com/posts/atom") {
+          return new Response(ARTICLE_HTML, { status: 200 });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      },
+      async () => {
+        // 1. /discover JSON
+        const discRes = await invokeWorker(
+          new Request(
+            `https://${SELF_HOST}/discover?url=${encodeURIComponent("https://example.com/")}&format=json`,
+          ),
+        );
+        expect(discRes.status).toBe(200);
+        const discJson = await discRes.json() as { feeds: { url: string }[] };
+        expect(discJson.feeds.length).toBe(2);
+
+        // 2. /preview on multi-feed site renders feed picker
+        const pickerRes = await invokeWorker(
+          new Request(
+            `https://${SELF_HOST}/preview?url=${encodeURIComponent("https://example.com/")}`,
+          ),
+        );
+        expect(pickerRes.status).toBe(200);
+        expect(await pickerRes.text()).toContain("Discovered Feeds");
+
+        // 3. /preview on feed renders diagnostics + articles
+        const previewRes = await invokeWorker(
+          new Request(
+            `https://${SELF_HOST}/preview?url=${encodeURIComponent("https://example.com/atom.xml")}`,
+          ),
+        );
+        expect(previewRes.status).toBe(200);
+        const previewHtml = await previewRes.text();
+        expect(previewHtml).toContain("Subscribe to this expanded feed");
+        expect(previewHtml).toContain("Atom Entry");
+
+        // 4. /article Markdown + KV hit
+        const artMd = await invokeWorker(
+          new Request(
+            `https://${SELF_HOST}/article?url=${encodeURIComponent("https://example.com/posts/first")}&format=md`,
+          ),
+        );
+        expect(artMd.status).toBe(200);
+        expect(artMd.headers.get("content-type")).toContain("text/markdown");
+        expect(await artMd.text()).toContain("Cloudflare Workers");
+
+        // 5. ETag + 304 + HEAD on JSON Feed 1.1
+        const jsonUrl = `https://${SELF_HOST}/?url=${encodeURIComponent("https://example.com/atom.xml")}&format=json`;
+        const j1 = await invokeWorker(new Request(jsonUrl));
+        expect(j1.status).toBe(200);
+        expect(j1.headers.get("content-type")).toContain("application/feed+json");
+        const etag = j1.headers.get("etag")!;
+        expect(etag).toBeTruthy();
+
+        const j304 = await invokeWorker(
+          new Request(jsonUrl, { headers: { "if-none-match": etag } }),
+        );
+        expect(j304.status).toBe(304);
+        expect(await j304.text()).toBe("");
+
+        const jHead = await invokeWorker(
+          new Request(jsonUrl, { method: "HEAD" }),
+        );
+        expect(jHead.status).toBe(200);
+        expect(await jHead.text()).toBe("");
+
+        // 6. POST /mcp extract_article
+        const mcpRes = await invokeWorker(
+          new Request(`https://${SELF_HOST}/mcp`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: {
+                name: "extract_article",
+                arguments: { url: "https://example.com/posts/first" },
+              },
+            }),
+          }),
+        );
+        expect(mcpRes.status).toBe(200);
+        const mcpJson = await mcpRes.json() as {
+          result: { content: { text: string }[] };
+        };
+        expect(mcpJson.result.content[0].text).toContain("Cloudflare Workers");
+
+        // 7. Rate limiter returns 429
+        const limitedRes = await invokeWorker(
+          new Request(jsonUrl),
+          {
+            RATE_LIMITER: {
+              limit: () => Promise.resolve({ success: false }),
+            } as RateLimit,
+          },
+        );
+        expect(limitedRes.status).toBe(429);
+        expect(limitedRes.headers.get("retry-after")).toBe("60");
+      },
+    );
   });
 });

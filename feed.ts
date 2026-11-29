@@ -1,8 +1,11 @@
 /*
-  feed.ts - the feed itself: `exportFeed` renders a parsed feed as the RSS 2.0 document a reader receives
-  (at most MAX_ITEMS items and at most MAX_DOCUMENT_BYTES, so an upstream's entry count and item sizes cannot
-  become unbounded export work - full-rss-l66, full-rss-nb7), and `processFeed` fills in each item's full
-  article content (up to MAX_ARTICLES) using content.ts.
+  feed.ts - the feed itself:
+    * `processFeed` / `processFeedWithDiagnostics` expands up to `maxArticles` emittable items concurrently
+      (bounded worker pool, smart skip for already-full content, per-item diagnostics) using `content.ts`.
+    * `exportFeed` (RSS 2.0), `exportAtomFeed` (Atom 1.0), `exportJsonFeed` (JSON Feed 1.1),
+      `exportMarkdownFeed` (Markdown digest), and `exportFeedAs` render a parsed feed under one shared set of
+      security and size invariants (`MAX_ITEMS`, `MAX_DOCUMENT_BYTES`, `MAX_CHANNEL_FIELD_CHARS`, shared HTML
+      sanitization, safe link/id filtering, and XML 1.0 character stripping).
 
   Parsing the incoming XML document is deliberately NOT here: that happens at the HTTP boundary in
   server.ts, which hands this module a parsed Feed (full-rss-11b, the ADR full-rss-7d0).
@@ -10,39 +13,92 @@
 
 import { Rss } from "@feed/feed";
 import type { Feed } from "@mikaelporttila/rss";
-import sanitizeHtml from "sanitize-html";
 import {
   type ArticleCache,
-  fetchContent,
+  countWords,
+  fetchArticle,
   type FetchContentOptions,
+  sanitizeArticleHtml,
+  type SanitizePolicyOptions,
+  sha256Hex,
 } from "./content.ts";
 import { sanitizeForLog } from "./log-sanitize.ts";
 
-/*
-  Feed-supplied markup is untrusted input on its way to a reader: an item whose article expansion was
-  skipped (no link, or past MAX_ARTICLES) or fell back after a fetch error carries the publisher's raw HTML
-  into content:encoded and description, and a feed reader renders that HTML. Expanded articles pass through
-  sanitize-html in content.ts already; run every item through the same defaults here at the single export
-  boundary, so the guarantee does not depend on which path filled the item (full-rss-9vl). sanitize-html is
-  idempotent under a fixed config, so the already-sanitized expanded content is unchanged by the second pass.
-*/
-const sanitizeFeedHtml = (html: string | undefined): string =>
-  sanitizeHtml(html ?? "");
+export type FeedFormat = "rss" | "atom" | "json" | "md";
+
+export type ExportFeedOptions = SanitizePolicyOptions & {
+  /** Optional canonical URL of this expanded feed (emitted as rel="self" / feed_url). */
+  selfFeedUrl?: string;
+};
+
+export type ProcessFeedOptions = FetchContentOptions & {
+  /** Maximum number of articles to expand (clamped to 1..15, default: 10). */
+  maxArticles?: number;
+  /** Maximum concurrent article fetches (clamped to 1..6, default: 4). */
+  concurrency?: number;
+  /** Force expansion even when the feed item already appears to contain full article content. */
+  force?: boolean;
+};
+
+export type ItemExpansionStatus =
+  | "expanded"
+  | "cached"
+  | "skipped_full"
+  | "skipped_limit"
+  | "skipped_no_link"
+  | "fallback";
+
+export type ItemDiagnostic = {
+  title: string;
+  link: string;
+  published?: string;
+  author?: string;
+  categories: string[];
+  status: ItemExpansionStatus;
+  reason?: string;
+  originalWords: number;
+  finalWords: number;
+  originalSummaryHtml: string;
+  expandedHtml: string;
+};
+
+export type FeedDiagnostics = {
+  totalItems: number;
+  expandedCount: number;
+  cachedCount: number;
+  skippedFullCount: number;
+  skippedLimitCount: number;
+  fallbackCount: number;
+  originalTotalWords: number;
+  finalTotalWords: number;
+  durationMs: number;
+  items: ItemDiagnostic[];
+};
+
+export type ProcessFeedResult = {
+  feed: Feed;
+  diagnostics: FeedDiagnostics;
+};
+
+export const DEFAULT_MAX_ARTICLES = 10;
+export const MAX_ALLOWED_ARTICLES = 15;
+export const DEFAULT_CONCURRENCY = 4;
+const MAX_CONCURRENCY = 6;
+const FULL_CONTENT_MIN_CHARS = 1500;
 
 /*
-  RSS 2.0 gives every item its own <author> and <category> elements, and @feed/feed can express neither: its
-  RssItem is exactly {title, link, id, updated, description, content} (plus image since 1.3.0) and anything
-  else handed to addItem() is silently ignored - measured against jsr:@feed/feed@1.1.0 and @1.3.0
-  (full-rss-fhy, and the reason an item's parsed author used to be dead code in full-rss-dhz).
-
-  Items are therefore added through the small subclass below, which writes those two elements at the single
-  place the library emits for every item, "    </item>\n":
-    * in the order addItem was called - entry order - so an item's metadata lands on its own item;
-    * only when there is something to write, so an item with neither renders exactly as it did before;
-    * after checking the item count, so a change to the library's item rendering fails loudly instead of
-      putting one article's author on another article.
+  Feed-supplied markup is untrusted input on its way to a reader: run every item and channel description
+  through the shared sanitize-html policy from content.ts at the single export boundary (full-rss-9vl,
+  full-rss-gab). Sanitization is idempotent under a fixed config, so already-sanitized expanded content is
+  unchanged by the second pass.
 */
+const sanitizeFeedHtml = (
+  html: string | undefined,
+  options?: SanitizePolicyOptions,
+): string => sanitizeArticleHtml(html, options);
+
 const ITEM_END = "    </item>\n";
+const ATOM_ENTRY_END = "  </entry>\n";
 
 const XML_ESCAPES: Record<string, string> = {
   "&": "&amp;",
@@ -52,55 +108,18 @@ const XML_ESCAPES: Record<string, string> = {
   "'": "&apos;",
 };
 
-// One pass over the characters, so an entity that is already escaped is never escaped twice (the same
-// reason templates/index.ts spells its HTML escaper out rather than chaining replaces).
-//
-// Escaping is not sanitising: this makes a string safe to place between tags, it does not make it legal XML
-// (see stripXmlIllegal below, which runs once on the whole document).
-const escapeXml = (value: string): string =>
+export const escapeXml = (value: string): string =>
   value.replace(/[&<>"']/g, (char) => XML_ESCAPES[char] ?? char);
 
-/*
-  XML 1.0 cannot represent every character a JavaScript string can hold. Its Char production is
-  #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF], so the C0 controls other than tab,
-  newline and carriage return, the two BMP noncharacters U+FFFE/U+FFFF, and unpaired surrogates (which cannot
-  be encoded as UTF-8 at all) are all forbidden. A publisher's article that contains one - a form feed left
-  behind by a PDF scrape is the everyday case - makes this document NOT well-formed, and a reader rejects the
-  whole feed for it rather than skipping the one item that carried the character (full-rss-7kn).
-
-  The strip happens ONCE, on the rendered document, rather than in each escaper. escapeXml above covers only
-  the two elements this module writes itself (<author>, <category>); title, description, link, guid and
-  content:encoded all go through @feed/feed, so a per-field fix is only ever as complete as the list of fields
-  that happens to exist today. Running over the whole document is safe because it is assembled entirely from
-  strings written here, and every entity escapeXml emits is ASCII - no character it removes can be part of
-  one.
-
-  Removing rather than substituting is deliberate: the surrounding text is what the publisher sent, and a
-  replacement (a space, U+FFFD) would be text this service invented. Tab, newline and carriage return are
-  kept, since they are legal and are how pre-formatted article bodies are laid out.
-
-  The class IS the spec's complement, not a guessed set, and the surrogate arm relies on the `u` flag: in
-  Unicode mode a surrogate range matches only a LONE surrogate, because a valid astral character reaches the
-  regex as one code point (measured: "x\u{1F600}y" is unchanged by this replace).
-*/
+// Deliberately names the forbidden control characters of XML 1.0's Char production (full-rss-7kn).
 const XML_ILLEGAL =
-  // Deliberately names the forbidden control characters of XML 1.0's Char production.
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDFFF]/gu;
 
-const stripXmlIllegal = (xml: string): string => xml.replace(XML_ILLEGAL, "");
+export const stripXmlIllegal = (xml: string): string =>
+  xml.replace(XML_ILLEGAL, "");
 
 type ItemAuthor = { name?: string; email?: string };
 
-/*
-  An item's author in the shape RSS 2.0 expects, "email (Name)" - the same shape @feed/feed writes for the
-  channel's author, so an RSS 2.0 feed round-trips: the parser hands that line back as `name` (its shape is
-  {name: "ada@example.com (Ada Lovelace)"}) and it is passed through unchanged.
-
-  A name with no email is written as it stands rather than dropped. In the spec <author> is an email address,
-  so the purist spelling of a name is Dublin Core's <dc:creator>, which would mean declaring a second namespace
-  on <rss> for the everyday Atom case of "<author><name>Grace Hopper</name></author>". Carrying the name in
-  <author> - which the channel block here already does - is the smaller change and still reaches readers.
-*/
 const itemAuthor = (author: ItemAuthor | undefined): string | undefined => {
   if (author == null) {
     return undefined;
@@ -120,22 +139,6 @@ const itemCategories = (
     .map((category) => (category.term ?? "").trim())
     .filter((term) => term !== "");
 
-/*
-  A feed's own links - the channel <link>, each item's <link> and its <guid> - are publisher-controlled text
-  that this document re-emits verbatim into what a reader consumes. The scheme decides what happens when a
-  reader, or the browser it hands an item to, acts on that string: `javascript:` runs in the page rendering
-  the item and `data:` can carry a whole HTML document, so neither may be re-emitted (full-rss-d2m).
-
-  <link> is a navigation target, so it is held to what RSS/Atom mean by a link: http(s), copied unchanged
-  (the parser hands back absolute hrefs), otherwise dropped to an empty element - the same shape an item
-  with no link at all already produces.
-
-  <guid> is an IDENTIFIER, not a link. Atom ids are routinely `urn:uuid:...` or `tag:blogger.com,...`, and
-  dropping those would leave items with no id, so readers could no longer tell two versions of a feed apart
-  (Atom feeds round-trip through this document by design). Only schemes a consumer can be made to ACT on are
-  dropped. Detection goes through the URL parser so the obfuscated spellings normalise - `  JaVaScRiPt:`,
-  `java\tscript:` and friends - before they are compared.
-*/
 const ACTIVE_SCHEMES: ReadonlySet<string> = new Set([
   "javascript:",
   "vbscript:",
@@ -155,7 +158,6 @@ const ACTIVE_SCHEMES: ReadonlySet<string> = new Set([
   "mocha:",
 ]);
 
-/** The scheme of `value` according to the URL parser, or null when it is not a URL at all. */
 const schemeOf = (value: string): string | null => {
   try {
     return new URL(value).protocol.toLowerCase();
@@ -165,14 +167,14 @@ const schemeOf = (value: string): string | null => {
 };
 
 /** A link this document may carry: http(s) exactly, otherwise nothing. */
-const safeLink = (raw: string | undefined): string => {
+export const safeLink = (raw: string | undefined): string => {
   const value = (raw ?? "").trim();
   const scheme = schemeOf(value);
   return scheme === "http:" || scheme === "https:" ? value : "";
 };
 
 /** An identifier this document may carry: anything a consumer cannot be made to act on. */
-const safeId = (raw: string | undefined): string => {
+export const safeId = (raw: string | undefined): string => {
   const value = (raw ?? "").trim();
   return ACTIVE_SCHEMES.has(schemeOf(value) ?? "") ? "" : value;
 };
@@ -186,13 +188,23 @@ type FeedItem = {
   content: { body: string; type: string };
 };
 
-type ItemMetadata = { author?: string; categories: string[] };
+type ItemMetadata = {
+  author?: string;
+  authorName?: string;
+  authorEmail?: string;
+  categories: string[];
+};
 
 type ChannelArgs = {
   title: string;
   description: string;
   link: string;
   authors: { name: string; email: string; link?: string }[];
+};
+
+type NormalizedFeed = {
+  channel: ChannelArgs;
+  items: { item: FeedItem; metadata: ItemMetadata }[];
 };
 
 class RssWithItemMetadata {
@@ -239,64 +251,37 @@ class RssWithItemMetadata {
 }
 
 /*
-  The single entry-selection predicate for both bounded loops below.
-
-  `exportFeed` may only emit an entry that has a title (an RSS item with no title is not a document a reader
-  can use, so untitled entries are dropped), and `processFeed` may only spend an article fetch on an entry
-  that can become an emitted item. Those two conditions are the same condition: when the loops disagree, a
-  feed of link-bearing but title-less entries burns the whole MAX_ARTICLES expansion budget - ten outbound
-  fetches, each one an article fetched and converted - on entries the export then drops, and the titled
-  entries that follow come back unexpanded (the factory finding tm-article-budget-vs-item-budget-mismatch).
-  Sharing the predicate is what keeps them from drifting apart again, so both loops call it rather than each
-  writing down its own test.
+  The single entry-selection predicate for both bounded loops (full-rss-2t8).
 */
 const isEmittable = (entry: Feed["entries"][number]): boolean =>
   entry.title != null;
 
-/** Reused so measuring a document does not re-instantiate the encoder per export. */
 const documentEncoder = new TextEncoder();
 
-/**
- * The aggregate bound on the document a reader receives, in UTF-8 bytes (full-rss-nb7). The per-item bounds
- * (MAX_ITEMS on count, MAX_ARTICLE_BYTES on one article's input) do not bound their SUM: ten expanded
- * articles at the 5MB article cap plus two hundred stub items build a ~50MB document in memory and on the
- * wire. 8MB admits one maximal legitimate article (5MB) plus every stub item whole, so the bound never
- * costs a legitimate feed more than its most extreme single article, while capping what a publisher can
- * make this service assemble, hold and serve by an order of magnitude.
- */
+/** Aggregate UTF-8 byte bound on any exported feed document (full-rss-nb7). */
 export const MAX_DOCUMENT_BYTES = 8 * 1024 * 1024;
 
-/**
- * The per-field character cap on the feed-supplied CHANNEL skeleton (title, description, author name,
- * email and link). The channel cannot be truncated the way items can - it is the document's skeleton - so
- * its fields are clamped at the source instead (full-rss-s08): the feed-input byte cap does not bound the
- * serialized channel, because escapeXml amplifies (`&` -> `&amp;` is 6x, so a 2MB input of ampersands
- * built a 13.5MB channel-only document). 128K characters x 6x amplification bounds one field at ~768KB
- * serialized; the whole skeleton stays under ~5MB even with every channel field pathological, below the
- * document budget, and the item walk below adapts for whatever the skeleton leaves. 128K characters is
- * already far beyond any legitimate title or blurb, so the clamp never touches a real feed.
- */
+/** Per-field character cap on channel metadata to bound XML escape amplification (full-rss-s08). */
 export const MAX_CHANNEL_FIELD_CHARS = 131_072;
 
-/** The longest prefix of `value` that fits the channel-field cap, never splitting a surrogate pair. */
+const MAX_ITEMS = 200;
+
 const clampChannelText = (value: string): string => {
   if (value.length <= MAX_CHANNEL_FIELD_CHARS) return value;
   let end = MAX_CHANNEL_FIELD_CHARS;
   const code = value.charCodeAt(end - 1);
-  // A high surrogate at the cut has lost its partner: drop it rather than emit half a character.
   if (code >= 0xd800 && code <= 0xdbff) end -= 1;
   return value.slice(0, end);
 };
 
-export const exportFeed = (feed: Feed): string => {
-  // Let's just assume RSS.
-
+const normalizeFeed = (
+  feed: Feed,
+  options?: ExportFeedOptions,
+): NormalizedFeed => {
   const parseAuthors = (
     author: undefined | typeof feed.author,
   ): [] | [{ name: string; email: string; link?: string }] => {
-    if (author == null) {
-      return [];
-    }
+    if (author == null) return [];
     return [
       {
         name: author.name || "",
@@ -306,67 +291,33 @@ export const exportFeed = (feed: Feed): string => {
     ];
   };
 
-  // The channel's configuration is hoisted so an over-budget document can be re-rendered with a fresh
-  // builder: sanitizeFeedHtml is idempotent, so the re-rendered channel is byte-identical to the first.
-  const channelArgs = {
+  const channel: ChannelArgs = {
     title: clampChannelText(feed.title?.value || ""),
-    // The channel's description is feed-supplied markup exactly as an item's is, and a reader that renders a
-    // channel blurb renders this one: without the pass it reached the reader escaped-but-intact, so a
-    // publisher could put a script, an event handler or a `javascript:` link in the CHANNEL and have it run
-    // where the same markup in an item would have been stripped (full-rss-gab, the factory finding
-    // tm-channel-metadata-unsanitized). Sanitising is idempotent, so nothing an item already carries changes.
-    //
-    // The channel TITLE is deliberately left as text, and so is every item title: a title is a text field,
-    // `escapeXml` in the builder is the complete guarantee for one, and sanitising it would silently corrupt
-    // legitimate titles (`C++ & <Rust>` loses the bracketed word to a tag stripper). Only the fields a reader
-    // may render as HTML are sanitised, which is the same line the item loop draws.
-    description: clampChannelText(sanitizeFeedHtml(feed.description)),
+    description: clampChannelText(sanitizeFeedHtml(feed.description, options)),
     link: clampChannelText(safeLink(feed.links[0])),
     authors: parseAuthors(feed.author).map((author) => ({
       ...author,
-      // String() guards the shape: a parser revision that hands back a non-string author field must hit the
-      // clamp, not a TypeError.
       name: clampChannelText(String(author.name ?? "")),
       email: clampChannelText(String(author.email ?? "")),
       link: author.link == null
         ? undefined
-        : clampChannelText(String(author.link)),
+        : clampChannelText(safeLink(String(author.link)) || ""),
     })),
   };
 
-  /*
-    The export is where an upstream's entry count becomes this service's work: every entry that reaches the
-    body of this loop costs two sanitize-html passes and a place in the built document, so the loop is
-    bounded at MAX_ITEMS EMITTED items (full-rss-l66, the factory finding tm-unbounded-item-emission).
-    The bound counts emitted items, not entries scanned: an entry without a title is skipped before any of
-    that work and costs the loop nothing, so it does not spend the budget. 200 keeps every realistic feed
-    whole; a feed with tens of thousands of entries is truncated, as feed readers bound feeds themselves.
-
-    The items are collected first and rendered afterwards, so the document budget below can re-render a
-    prefix of them without re-running the sanitising passes.
-  */
-  const MAX_ITEMS = 200;
-  const collected: { item: FeedItem; metadata: ItemMetadata }[] = [];
+  const items: { item: FeedItem; metadata: ItemMetadata }[] = [];
   for (const entry of feed.entries) {
-    if (collected.length >= MAX_ITEMS) {
-      break;
-    }
-    if (!isEmittable(entry)) {
-      continue;
-    }
+    if (items.length >= MAX_ITEMS) break;
+    if (!isEmittable(entry)) continue;
 
-    const content = sanitizeFeedHtml(entry.content?.value);
-
+    const content = sanitizeFeedHtml(entry.content?.value, options);
     const links = entry.links?.map((link) => link.href) || [];
-
     const date = entry.published || entry.updated || new Date();
 
-    // The item's author and categories go with the item: the subclass above writes them into the item's own
-    // block, because the builder cannot carry them itself (full-rss-fhy).
-    collected.push({
+    items.push({
       item: {
         title: entry.title?.value || "",
-        description: sanitizeFeedHtml(entry.description?.value),
+        description: sanitizeFeedHtml(entry.description?.value, options),
         link: safeLink(links[0]),
         id: safeId(entry.id),
         updated: date,
@@ -377,125 +328,554 @@ export const exportFeed = (feed: Feed): string => {
       },
       metadata: {
         author: itemAuthor(entry.author),
+        authorName: (entry.author?.name ?? "").trim() || undefined,
+        authorEmail: (entry.author?.email ?? "").trim() || undefined,
         categories: itemCategories(entry.categories),
       },
     });
   }
 
-  const render = (count: number): string => {
-    const doc = new RssWithItemMetadata(channelArgs);
-    for (const { item, metadata } of collected.slice(0, count)) {
-      doc.addItemWithMetadata(item, metadata);
-    }
-    return doc.build();
-  };
+  return { channel, items };
+};
 
-  /*
-    The aggregate byte budget (full-rss-nb7): measure the whole document, and only when it is over
-    MAX_DOCUMENT_BYTES, keep the longest PREFIX of items that fits and re-render just that. Truncation, not
-    refusal: throwing here would fail the whole request because one article was huge, and a smaller whole
-    feed is what the reader can still use. RSS items are newest-first, so the prefix that survives is the
-    head of the feed. The walk derives each item's byte size from the one build (split on ITEM_END, which is
-    pure ASCII, so per-part byte lengths sum to the document's), costing no extra serialisation passes on
-    the happy path beyond the single measurement.
-
-    A single item larger than the whole budget is dropped with the rest (keep lands on 0 and the document is
-    channel-only): a document budget that could not drop an item would be no bound at all. The channel
-    skeleton itself is clamped field by field (MAX_CHANNEL_FIELD_CHARS above) - clamping, not dropping,
-    because the channel is the document's identity: without it a dropped-items feed would have no title or
-    link, and refusing would fail the whole request.
-
-    Interplay with processFeed: an article fetch may still be spent on an item the budget later drops, the
-    same way one is spent on an item past MAX_ITEMS. Ten fetches is the worst such waste, bounded.
-  */
-  const built = render(collected.length);
-  let keep = collected.length;
+/**
+ * Truncate any serialized document to the longest prefix of items fitting within MAX_DOCUMENT_BYTES.
+ * Uses an exact byte walk on `delimiter` when provided, or binary search on `render(count)` otherwise.
+ */
+const fitDocumentToBudget = (
+  totalCount: number,
+  render: (count: number) => string,
+  delimiter?: string,
+): string => {
+  const built = render(totalCount);
   if (
-    documentEncoder.encode(built).byteLength > MAX_DOCUMENT_BYTES && keep > 0
+    documentEncoder.encode(built).byteLength <= MAX_DOCUMENT_BYTES ||
+    totalCount === 0
   ) {
-    const parts = built.split(ITEM_END);
-    const endBytes = documentEncoder.encode(ITEM_END).byteLength;
+    return built;
+  }
+
+  let keep = totalCount;
+  if (delimiter != null) {
+    const parts = built.split(delimiter);
+    const endBytes = documentEncoder.encode(delimiter).byteLength;
     let running = documentEncoder.encode(parts[parts.length - 1]).byteLength;
     keep = 0;
-    for (let i = 0; i < collected.length; i++) {
+    for (let i = 0; i < totalCount; i++) {
       running += endBytes + documentEncoder.encode(parts[i]).byteLength;
       if (running > MAX_DOCUMENT_BYTES) break;
       keep = i + 1;
     }
-    let xml = render(keep);
-    let size = documentEncoder.encode(xml).byteLength;
-    // The walk's sizes come from the same build the prefix is re-rendered from, so the rebuild should sit
-    // exactly where the walk put it. If a builder rendering change ever makes it differ, drop items one at
-    // a time until the document fits - the bound is hard, not advisory (full-rss-nb7).
-    while (size > MAX_DOCUMENT_BYTES && keep > 0) {
-      keep--;
-      xml = render(keep);
-      size = documentEncoder.encode(xml).byteLength;
+  } else {
+    let low = 0;
+    let high = totalCount;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      const bytes = documentEncoder.encode(render(mid)).byteLength;
+      if (bytes <= MAX_DOCUMENT_BYTES) {
+        low = mid;
+      } else {
+        high = mid - 1;
+      }
     }
-    // stripXmlIllegal only removes, so a measured document cannot grow past the budget here.
-    return stripXmlIllegal(xml);
+    keep = low;
   }
-  // The single export boundary: whatever a reader receives has passed through here, so this is the one place
-  // the document's character set has to be legal XML 1.0 (stripXmlIllegal above).
-  return stripXmlIllegal(built);
+
+  let doc = render(keep);
+  let size = documentEncoder.encode(doc).byteLength;
+  while (size > MAX_DOCUMENT_BYTES && keep > 0) {
+    keep--;
+    doc = render(keep);
+    size = documentEncoder.encode(doc).byteLength;
+  }
+  return doc;
+};
+
+/** Export a parsed feed as RSS 2.0 XML (default format). */
+export const exportFeed = (
+  feed: Feed,
+  options?: ExportFeedOptions,
+): string => {
+  const { channel, items } = normalizeFeed(feed, options);
+  const render = (count: number): string => {
+    const doc = new RssWithItemMetadata(channel);
+    for (const { item, metadata } of items.slice(0, count)) {
+      doc.addItemWithMetadata(item, metadata);
+    }
+    return doc.build();
+  };
+  return stripXmlIllegal(fitDocumentToBudget(items.length, render, ITEM_END));
+};
+
+/** Export a parsed feed as Atom 1.0 XML under the exact same bounds and sanitization policy. */
+export const exportAtomFeed = (
+  feed: Feed,
+  options?: ExportFeedOptions,
+): string => {
+  const { channel, items } = normalizeFeed(feed, options);
+  const selfUrl = safeLink(options?.selfFeedUrl);
+  const feedUpdated = (
+    items[0]?.item.updated ??
+    feed.updateDate ??
+    new Date()
+  ).toISOString();
+  const feedId = safeId(feed.id) || selfUrl || channel.link || "urn:fullrss:feed";
+
+  const render = (count: number): string => {
+    const parts: string[] = [
+      `<?xml version="1.0" encoding="UTF-8"?>\n`,
+      `<feed xmlns="http://www.w3.org/2005/Atom">\n`,
+      `  <title>${escapeXml(channel.title)}</title>\n`,
+    ];
+    if (channel.description) {
+      parts.push(
+        `  <subtitle type="html">${escapeXml(channel.description)}</subtitle>\n`,
+      );
+    }
+    if (channel.link) {
+      parts.push(
+        `  <link rel="alternate" href="${escapeXml(channel.link)}"/>\n`,
+      );
+    }
+    if (selfUrl) {
+      parts.push(`  <link rel="self" href="${escapeXml(selfUrl)}"/>\n`);
+    }
+    parts.push(
+      `  <id>${escapeXml(feedId)}</id>\n`,
+      `  <updated>${feedUpdated}</updated>\n`,
+      `  <generator uri="https://fullrss.dev">FullRSS</generator>\n`,
+    );
+    for (const author of channel.authors) {
+      if (!author.name && !author.email) continue;
+      parts.push(`  <author>\n`);
+      if (author.name) {
+        parts.push(`    <name>${escapeXml(author.name)}</name>\n`);
+      }
+      if (author.email) {
+        parts.push(`    <email>${escapeXml(author.email)}</email>\n`);
+      }
+      if (author.link) {
+        parts.push(`    <uri>${escapeXml(author.link)}</uri>\n`);
+      }
+      parts.push(`  </author>\n`);
+    }
+
+    for (const { item, metadata } of items.slice(0, count)) {
+      const entryId = item.id || item.link || `urn:fullrss:item:${sha256Hex(item.title)}`;
+      const body = item.content.body || item.description;
+      parts.push(
+        `  <entry>\n`,
+        `    <title>${escapeXml(item.title)}</title>\n`,
+      );
+      if (item.link) {
+        parts.push(`    <link rel="alternate" href="${escapeXml(item.link)}"/>\n`);
+      }
+      parts.push(
+        `    <id>${escapeXml(entryId)}</id>\n`,
+        `    <updated>${item.updated.toISOString()}</updated>\n`,
+      );
+      if (metadata.authorName || metadata.authorEmail || metadata.author) {
+        parts.push(`    <author>\n`);
+        parts.push(
+          `      <name>${
+            escapeXml(metadata.authorName || metadata.author || "")
+          }</name>\n`,
+        );
+        if (metadata.authorEmail) {
+          parts.push(
+            `      <email>${escapeXml(metadata.authorEmail)}</email>\n`,
+          );
+        }
+        parts.push(`    </author>\n`);
+      }
+      for (const category of metadata.categories) {
+        parts.push(`    <category term="${escapeXml(category)}"/>\n`);
+      }
+      if (item.description) {
+        parts.push(
+          `    <summary type="html">${escapeXml(item.description)}</summary>\n`,
+        );
+      }
+      if (body) {
+        parts.push(
+          `    <content type="html">${escapeXml(body)}</content>\n`,
+        );
+      }
+      parts.push(ATOM_ENTRY_END);
+    }
+
+    parts.push(`</feed>\n`);
+    return parts.join("");
+  };
+
+  return stripXmlIllegal(
+    fitDocumentToBudget(items.length, render, ATOM_ENTRY_END),
+  );
+};
+
+/** Export a parsed feed as JSON Feed 1.1 under the exact same bounds and sanitization policy. */
+export const exportJsonFeed = (
+  feed: Feed,
+  options?: ExportFeedOptions,
+): string => {
+  const { channel, items } = normalizeFeed(feed, options);
+  const selfUrl = safeLink(options?.selfFeedUrl);
+
+  const render = (count: number): string => {
+    const authors = channel.authors
+      .filter((a) => a.name || a.link)
+      .map((a) => ({
+        ...(a.name ? { name: a.name } : {}),
+        ...(a.link ? { url: a.link } : {}),
+      }));
+
+    const doc: Record<string, unknown> = {
+      version: "https://jsonfeed.org/version/1.1",
+      title: channel.title,
+      ...(channel.link ? { home_page_url: channel.link } : {}),
+      ...(selfUrl ? { feed_url: selfUrl } : {}),
+      ...(channel.description ? { description: channel.description } : {}),
+      ...(authors.length > 0 ? { authors } : {}),
+      items: items.slice(0, count).map(({ item, metadata }) => {
+        const itemAuthors = metadata.author
+          ? [{ name: metadata.authorName || metadata.author }]
+          : undefined;
+        return {
+          id: item.id || item.link || sha256Hex(item.title),
+          ...(item.link ? { url: item.link } : {}),
+          title: item.title,
+          ...(item.content.body
+            ? { content_html: item.content.body }
+            : item.description
+            ? { content_html: item.description }
+            : {}),
+          ...(item.description ? { summary: item.description } : {}),
+          date_published: item.updated.toISOString(),
+          ...(itemAuthors ? { authors: itemAuthors } : {}),
+          ...(metadata.categories.length > 0
+            ? { tags: metadata.categories }
+            : {}),
+        };
+      }),
+    };
+    return JSON.stringify(doc, null, 2);
+  };
+
+  return fitDocumentToBudget(items.length, render);
+};
+
+const htmlToPlainMarkdown = (html: string): string =>
+  html
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|h[1-6]|li|blockquote|pre|tr)>/gi, "\n\n")
+    .replace(/<li[^>]*>/gi, "- ")
+    .replace(/<h([1-6])[^>]*>/gi, (_m, level) => `${"#".repeat(Number(level))} `)
+    .replace(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, "[$2]($1)")
+    .replace(/<img[^>]+src="([^"]+)"[^>]*alt="([^"]*)"[^>]*\/?>/gi, "![$2]($1)")
+    .replace(/<img[^>]+alt="([^"]*)"[^>]*src="([^"]+)"[^>]*\/?>/gi, "![$1]($2)")
+    .replace(/<img[^>]+src="([^"]+)"[^>]*\/?>/gi, "![]($1)")
+    .replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, "`$1`")
+    .replace(/<(strong|b)[^>]*>([\s\S]*?)<\/(strong|b)>/gi, "**$2**")
+    .replace(/<(em|i)[^>]*>([\s\S]*?)<\/(em|i)>/gi, "_$2_")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+/** Export a parsed feed as a clean Markdown digest (ideal for offline reading & LLM pipelines). */
+export const exportMarkdownFeed = (
+  feed: Feed,
+  options?: ExportFeedOptions,
+): string => {
+  const { channel, items } = normalizeFeed(feed, options);
+
+  const render = (count: number): string => {
+    const lines: string[] = [`# ${channel.title || "Feed Digest"}`];
+    if (channel.link) lines.push("", `Source: ${channel.link}`);
+    if (channel.description) {
+      lines.push("", htmlToPlainMarkdown(channel.description));
+    }
+    lines.push("", "---");
+
+    for (const { item, metadata } of items.slice(0, count)) {
+      lines.push("", `## ${item.title}`);
+      const meta: string[] = [];
+      if (item.link) meta.push(`[Original](${item.link})`);
+      if (metadata.author) meta.push(`By ${metadata.author}`);
+      meta.push(item.updated.toISOString().slice(0, 10));
+      if (metadata.categories.length > 0) {
+        meta.push(metadata.categories.map((c) => `#${c}`).join(" "));
+      }
+      lines.push("", `_${meta.join(" · ")}_`);
+      const body = item.content.body || item.description;
+      if (body) {
+        lines.push("", htmlToPlainMarkdown(body));
+      }
+      lines.push("", "---");
+    }
+
+    return lines.join("\n").trim() + "\n";
+  };
+
+  return fitDocumentToBudget(items.length, render);
+};
+
+export const FEED_CONTENT_TYPES: Record<FeedFormat, string> = {
+  rss: "application/rss+xml",
+  atom: "application/atom+xml; charset=utf-8",
+  json: "application/feed+json; charset=utf-8",
+  md: "text/markdown; charset=utf-8",
+};
+
+/** Export a parsed feed in the requested format along with its canonical Content-Type. */
+export const exportFeedAs = (
+  feed: Feed,
+  format: FeedFormat,
+  options?: ExportFeedOptions,
+): { body: string; contentType: string } => {
+  switch (format) {
+    case "atom":
+      return {
+        body: exportAtomFeed(feed, options),
+        contentType: FEED_CONTENT_TYPES.atom,
+      };
+    case "json":
+      return {
+        body: exportJsonFeed(feed, options),
+        contentType: FEED_CONTENT_TYPES.json,
+      };
+    case "md":
+      return {
+        body: exportMarkdownFeed(feed, options),
+        contentType: FEED_CONTENT_TYPES.md,
+      };
+    case "rss":
+    default:
+      return {
+        body: exportFeed(feed, options),
+        contentType: FEED_CONTENT_TYPES.rss,
+      };
+  }
+};
+
+/**
+ * Compute a deterministic weak ETag for an exported feed document, stripping volatile build timestamps
+ * so polling feed readers receive `304 Not Modified` when the underlying articles have not changed.
+ */
+export const computeFeedEtag = (body: string, format: FeedFormat): string => {
+  const canonical = format === "rss"
+    ? body.replace(/<lastBuildDate>[^<]*<\/lastBuildDate>/g, "")
+    : body;
+  return `W/"${sha256Hex(`${format}:${canonical}`).slice(0, 24)}"`;
+};
+
+const TRUNCATION_TAIL_RE =
+  /(\[\s*(?:\.\.\.|…)\s*\]|\.\.\.|…|\b(?:read|continue|keep)\s+reading\b|\bview\s+full\s+(?:post|article)\b)\s*$/i;
+
+/**
+ * Detect whether an upstream feed item already carries substantial full content in `content:encoded` /
+ * Atom `<content>`, so genuinely full-text feeds avoid redundant article fetches unless `force=1` is set.
+ */
+export const isLikelyFullContent = (entry: Feed["entries"][number]): boolean => {
+  const rawContent = entry.content?.value;
+  if (!rawContent) return false;
+  const plain = rawContent.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  if (plain.length < FULL_CONTENT_MIN_CHARS) return false;
+  if (TRUNCATION_TAIL_RE.test(plain)) return false;
+  return true;
+};
+
+const clampLimit = (raw: number | undefined): number => {
+  if (raw == null || !Number.isFinite(raw)) return DEFAULT_MAX_ARTICLES;
+  return Math.max(1, Math.min(MAX_ALLOWED_ARTICLES, Math.floor(raw)));
+};
+
+const clampConcurrency = (raw: number | undefined): number => {
+  if (raw == null || !Number.isFinite(raw)) return DEFAULT_CONCURRENCY;
+  return Math.max(1, Math.min(MAX_CONCURRENCY, Math.floor(raw)));
+};
+
+const conciseReason = (err: unknown): string => {
+  const raw = err instanceof Error ? err.message : String(err);
+  const safe = sanitizeForLog(raw);
+  const httpMatch = safe.match(/HTTP\s+(\d{3})/);
+  if (httpMatch) return `HTTP ${httpMatch[1]}`;
+  if (safe.includes("Blocked URL")) return "Blocked URL";
+  if (safe.includes("Abort") || safe.includes("timed out")) return "Timed out";
+  if (safe.includes("exceeds the")) return "Over 5 MiB cap";
+  return safe.slice(0, 80);
 };
 
 /*
-  Process the feed and attempt to get the full content of each article.
+  Expand up to `maxArticles` emittable entries concurrently using a bounded worker pool, collecting per-item
+  and aggregate diagnostics while preserving feed order and fallback safety.
 */
+export const processFeedWithDiagnostics = async (
+  feed: Feed,
+  signal?: AbortSignal,
+  options?: ProcessFeedOptions,
+  store?: ArticleCache,
+): Promise<ProcessFeedResult> => {
+  const startedAt = Date.now();
+  const maxArticles = clampLimit(options?.maxArticles);
+  const concurrency = clampConcurrency(options?.concurrency);
+  const force = options?.force === true;
+
+  const sanitizeOpts: SanitizePolicyOptions = {
+    images: options?.images !== false,
+    links: options?.links !== false,
+  };
+
+  type ExpandTask = {
+    entry: Feed["entries"][number];
+    url: string;
+    diagIndex: number;
+  };
+
+  const diagnosticsItems: ItemDiagnostic[] = [];
+  const tasks: ExpandTask[] = [];
+  let budgeted = 0;
+
+  for (const item of feed.entries) {
+    if (diagnosticsItems.length >= MAX_ITEMS) break;
+    if (!isEmittable(item)) continue;
+
+    const title = item.title?.value || "";
+    const rawLink = item.links?.[0]?.href;
+    const link = safeLink(rawLink);
+    const originalRawHtml = item.content?.value || item.description?.value || "";
+    const originalSummaryHtml = sanitizeFeedHtml(originalRawHtml, sanitizeOpts);
+    const originalWords = countWords(originalSummaryHtml);
+    const publishedDate = item.published || item.updated;
+
+    const diag: ItemDiagnostic = {
+      title,
+      link,
+      published: publishedDate ? publishedDate.toISOString() : undefined,
+      author: itemAuthor(item.author),
+      categories: itemCategories(item.categories),
+      status: "skipped_no_link",
+      originalWords,
+      finalWords: originalWords,
+      originalSummaryHtml,
+      expandedHtml: originalSummaryHtml,
+    };
+
+    const diagIndex = diagnosticsItems.length;
+    diagnosticsItems.push(diag);
+
+    if (item.links == null || item.links.length === 0 || rawLink == null) {
+      diag.status = "skipped_no_link";
+      continue;
+    }
+
+    if (!force && isLikelyFullContent(item)) {
+      diag.status = "skipped_full";
+      continue;
+    }
+
+    if (budgeted >= maxArticles) {
+      diag.status = "skipped_limit";
+      continue;
+    }
+
+    budgeted++;
+    tasks.push({ entry: item, url: rawLink, diagIndex });
+  }
+
+  let cursor = 0;
+  const workerCount = Math.min(concurrency, tasks.length);
+
+  const runWorker = async (): Promise<void> => {
+    while (true) {
+      signal?.throwIfAborted();
+      const idx = cursor++;
+      if (idx >= tasks.length) break;
+      const { entry, url, diagIndex } = tasks[idx];
+      const diag = diagnosticsItems[diagIndex];
+
+      if (entry.content == null) {
+        entry.content = {};
+      }
+
+      try {
+        const result = await fetchArticle(url, signal, store, {
+          ...options,
+          itemTitle: diag.title,
+        });
+        entry.content.value = result.html;
+        diag.status = result.cacheStatus === "HIT" ? "cached" : "expanded";
+        diag.expandedHtml = result.html;
+        diag.finalWords = result.wordCount;
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        diag.status = "fallback";
+        diag.reason = conciseReason(e);
+        if (options?.structuredLogs) {
+          console.error(
+            JSON.stringify({
+              message: sanitizeForLog(
+                `Failed to fetch content for ${url}, ${e}`,
+              ),
+            }),
+          );
+        } else {
+          console.error(
+            sanitizeForLog(`Failed to fetch content for ${url}, ${e}`),
+          );
+        }
+      }
+    }
+  };
+
+  if (workerCount > 0) {
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  }
+
+  let expandedCount = 0;
+  let cachedCount = 0;
+  let skippedFullCount = 0;
+  let skippedLimitCount = 0;
+  let fallbackCount = 0;
+  let originalTotalWords = 0;
+  let finalTotalWords = 0;
+
+  for (const d of diagnosticsItems) {
+    originalTotalWords += d.originalWords;
+    finalTotalWords += d.finalWords;
+    if (d.status === "expanded") expandedCount++;
+    else if (d.status === "cached") cachedCount++;
+    else if (d.status === "skipped_full") skippedFullCount++;
+    else if (d.status === "skipped_limit") skippedLimitCount++;
+    else if (d.status === "fallback") fallbackCount++;
+  }
+
+  return {
+    feed,
+    diagnostics: {
+      totalItems: diagnosticsItems.length,
+      expandedCount,
+      cachedCount,
+      skippedFullCount,
+      skippedLimitCount,
+      fallbackCount,
+      originalTotalWords,
+      finalTotalWords,
+      durationMs: Date.now() - startedAt,
+      items: diagnosticsItems,
+    },
+  };
+};
+
+/** Process the feed and attempt to fetch the full content of each article. */
 export const processFeed = async (
   feed: Feed,
   signal?: AbortSignal,
-  egressOptions?: FetchContentOptions,
+  egressOptions?: ProcessFeedOptions,
   store?: ArticleCache,
-): Promise<Feed> => {
-  const MAX_ARTICLES = 10;
-  let articleCount = 0;
-  for (const item of feed.entries) {
-    signal?.throwIfAborted();
-    if (articleCount >= MAX_ARTICLES) {
-      // only process the first 10 articles
-      break;
-    }
-    // Same predicate as the export loop: an entry the export can never emit must not spend an article
-    // fetch from MAX_ARTICLES, or the budget is consumed by items the reader never receives.
-    if (!isEmittable(item) || item.links == null || item.links.length === 0) {
-      continue;
-    }
-
-    const url = item?.links[0].href;
-
-    if (url == null) {
-      continue;
-    }
-
-    if (item.content == null) {
-      item.content = {};
-    }
-
-    try {
-      item.content.value = await fetchContent(
-        url,
-        signal,
-        store,
-        egressOptions,
-      );
-    } catch (e) {
-      // There was an error parsing the content, let's just skip this article rather than nuke the feed.
-      if (signal?.aborted) throw e;
-      if (egressOptions?.structuredLogs) {
-        console.error(
-          JSON.stringify({
-            message: sanitizeForLog(`Failed to fetch content for ${url}, ${e}`),
-          }),
-        );
-      } else {
-        console.error(
-          sanitizeForLog(`Failed to fetch content for ${url}, ${e}`),
-        );
-      }
-    }
-    articleCount++;
-  }
-  return feed;
-};
+): Promise<Feed> =>
+  (await processFeedWithDiagnostics(feed, signal, egressOptions, store)).feed;

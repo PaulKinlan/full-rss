@@ -39,18 +39,39 @@ test("index renders the feed-URL form and the page heading", async () => {
   );
   assertIncludes(
     html,
-    '<input type="url" id="url" name="url" toolparamdescription="Public HTTP or HTTPS URL of the RSS feed to expand" required>',
+    '<input type="url" id="url" name="url" toolparamdescription="Public HTTP or HTTPS URL of the RSS feed to expand" required',
     "the URL input has an agent-readable parameter description and remains required",
   );
   assertIncludes(
     html,
-    '<input type="submit" value="Submit">',
-    "the submit button",
+    '<button type="submit" formaction="/preview" class="btn btn-primary">Preview &amp; Subscribe</button>',
+    "the preview submit button",
+  );
+  assertIncludes(
+    html,
+    '<button type="submit" class="btn">Open Feed</button>',
+    "the raw feed submit button",
   );
   assertIncludes(html, "<title>Full Feed RSS</title>", "the page title");
+  assertIncludes(
+    html,
+    '<meta name="color-scheme" content="light dark">',
+    "declares light/dark color-scheme support",
+  );
   assert(
     html.startsWith("<!DOCTYPE html>"),
     "the document starts with a doctype",
+  );
+});
+
+test("index prefills the URL input safely when provided", async () => {
+  const html = await new Response(
+    await index("Bad feed", { url: 'https://example.com/?a="x"' }),
+  ).text();
+  assertIncludes(
+    html,
+    'value="https://example.com/?a=&quot;x&quot;"',
+    "prefilled URL is HTML-escaped",
   );
 });
 

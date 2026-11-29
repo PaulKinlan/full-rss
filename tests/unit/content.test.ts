@@ -62,10 +62,62 @@ test("convertToMarkdown drops page chrome: style, script, nav, img and footer", 
   }
 });
 
-test("convertToMarkdown keeps link text but drops the href", () => {
-  const markdown = convertToMarkdown(PAGE);
-  assertIncludes(markdown, "Hello world.");
-  assertExcludes(markdown, "https://example.com/other");
+test("convertToMarkdown preserves safe links by default and unwraps them when links=false", () => {
+  const withLinks = convertToMarkdown(PAGE, {
+    baseUrl: "https://example.com/post",
+  });
+  assertIncludes(
+    withLinks,
+    "Hello [world](https://example.com/other).",
+    "safe http(s) links are preserved by default",
+  );
+  assertIncludes(
+    withLinks,
+    "![x](https://example.com/x.png)",
+    "relative images resolve against baseUrl by default",
+  );
+
+  const withoutLinksOrImages = convertToMarkdown(PAGE, {
+    baseUrl: "https://example.com/post",
+    links: false,
+    images: false,
+  });
+  assertIncludes(withoutLinksOrImages, "Hello world.");
+  assertExcludes(withoutLinksOrImages, "https://example.com/other");
+  assertExcludes(withoutLinksOrImages, "https://example.com/x.png");
+});
+
+test("convertToMarkdown uses Readability to isolate main content, promote lazy images, drop tracking pixels, and preserve fenced code languages", () => {
+  const articleHtml = `<!doctype html>
+<html>
+<head><title>Deep Dive — Example Blog</title></head>
+<body>
+  <nav><a href="/">Home</a></nav>
+  <aside class="sidebar"><p>Subscribe to our newsletter spam widget.</p></aside>
+  <article>
+    <h1>Deep Dive</h1>
+    <p>This is a detailed engineering article explaining Cloudflare Workers edge caching and Mozilla Readability extraction in depth.</p>
+    <p>Second paragraph with a <a href="/guide">relative guide link</a> and a <a href="javascript:alert(1)">hostile link</a>.</p>
+    <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="/assets/diagram.png" alt="Architecture">
+    <img src="https://tracker.example/pixel.gif" width="1" height="1" alt="tracker">
+    <pre><code class="language-ts">export const ok = true;</code></pre>
+  </article>
+  <footer>Copyright 2026</footer>
+</body>
+</html>`;
+
+  const md = convertToMarkdown(articleHtml, {
+    baseUrl: "https://example.com/posts/deep-dive",
+    itemTitle: "Deep Dive",
+  });
+  assertIncludes(md, "[relative guide link](https://example.com/guide)");
+  assertIncludes(md, "![Architecture](https://example.com/assets/diagram.png)");
+  assertIncludes(md, "```ts\nexport const ok = true;\n```");
+  assertExcludes(md, "javascript:alert");
+  assertExcludes(md, "tracker.example/pixel.gif");
+  assertExcludes(md, "Copyright 2026");
+  // Leading duplicate H1 matching itemTitle is deduplicated
+  assert(!md.startsWith("# Deep Dive"), "duplicate leading H1 is omitted");
 });
 
 test("convertToMarkdown converts headings to markdown", () => {
@@ -93,7 +145,7 @@ test("a failed cache write still returns converted article without an unhandled 
     const html = await fetchContent(url, undefined, store, PUBLIC_DNS);
     assertIncludes(
       html,
-      "Hello world.",
+      'Hello <a href="https://example.com/other">world</a>.',
       "converted article survives cache failure",
     );
     assertIncludes(
@@ -157,7 +209,11 @@ test("a 2xx article is converted and cached", async () => {
       store,
       PUBLIC_DNS,
     );
-    assertIncludes(html, "Hello world.", "the converted article");
+    assertIncludes(
+      html,
+      'Hello <a href="https://example.com/other">world</a>.',
+      "the converted article",
+    );
     assertEqual(writes.length, 1, "the 2xx article is cached once");
   } finally {
     globalThis.fetch = originalFetch;
@@ -283,7 +339,11 @@ test("an egress policy does not block articles on other hosts", async () => {
       store,
       { ...PUBLIC_DNS, selfOrigins: ["https://service.test"] },
     );
-    assertIncludes(html, "Hello world.", "a public article still expands");
+    assertIncludes(
+      html,
+      'Hello <a href="https://example.com/other">world</a>.',
+      "a public article still expands",
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -358,7 +418,11 @@ test("concurrent expansions of one article share a single fetch", async () => {
     const [a, b] = await Promise.all([first, second]);
     assertEqual(fetches, 1, "one upstream fetch for two concurrent callers");
     assertEqual(writes.count, 1, "one cache write");
-    assertIncludes(a, "Hello world.", "the article is converted");
+    assertIncludes(
+      a,
+      'Hello <a href="https://example.com/other">world</a>.',
+      "the article is converted",
+    );
     assertEqual(a, b, "both callers get the same document");
   } finally {
     globalThis.fetch = originalFetch;
@@ -571,7 +635,11 @@ test("a cached article is not served across egress policies", async () => {
   };
   try {
     const lax = await fetchContent(url, undefined, store, permissive);
-    assertIncludes(lax, "Hello world.", "the lax caller gets the article");
+    assertIncludes(
+      lax,
+      'Hello <a href="https://example.com/other">world</a>.',
+      "the lax caller gets the article",
+    );
     assertEqual(entries.size, 1, "and caches it");
     // The same policy reads that entry back: no second fetch.
     const again = await fetchContent(url, undefined, store, permissive);
@@ -635,7 +703,11 @@ test("a restart does not let a new process read an old resolver's cache", async 
       sharedStore,
       permissive,
     );
-    assertIncludes(lax, "Hello world.", "the lax process caches the article");
+    assertIncludes(
+      lax,
+      'Hello <a href="https://example.com/other">world</a>.',
+      "the lax process caches the article",
+    );
     assertEqual(entries.size, 1, "and leaves it in the persistent cache");
     // The "new process": same persisted cache, a brand-new module instance.
     vi.resetModules();

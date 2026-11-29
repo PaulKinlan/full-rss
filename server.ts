@@ -1,41 +1,76 @@
 /*
-  server.ts - the HTTP side: validate ?url=, fetch the feed document, parse it, hand the parsed feed to
-  feed.ts, and turn every outcome into a response. Importing this module binds nothing and performs no I/O;
-  worker.ts is the thin Cloudflare Workers entrypoint that wires KV, Cache API, and waitUntil (full-rss-11b).
+  server.ts - the HTTP boundary: route requests, validate URLs, enforce rate limits and request deadlines,
+  auto-discover feeds from website URLs, expand feeds/articles, handle conditional HTTP (ETag / 304 / HEAD),
+  serve the editorial UI (`/`, `/preview`, `/article`, `/discover`, `/opml`, `/app.js`), and expose the
+  Streamable HTTP MCP server (`/mcp`).
 
-  Expanded RSS responses are cached in Cloudflare's Cache API (`caches.default`) for 60s when
-  FULL_RSS_SELF_HOSTS is configured and a custom domain/route is attached.
+  Importing this module binds nothing and performs no I/O; `worker.ts` is the thin Cloudflare Workers
+  entrypoint that wires KV, Cache API, Rate Limiter, and `ctx.waitUntil` (full-rss-11b).
 */
 
 import process from "node:process";
 import { parseFeed } from "@mikaelporttila/rss";
-import { index } from "./templates/index.ts";
 import {
-  ARTICLE_CACHE_TTL_SECONDS,
   type ArticleCache,
+  computeExtractVariantKey,
   computePolicyKey,
+  type ExtractMode,
+  fetchArticle,
   type FetchContentOptions,
   sha256Hex,
 } from "./content.ts";
-import { exportFeed, processFeed } from "./feed.ts";
+import {
+  discoverFeeds,
+  discoverFeedsFromHtml,
+  looksLikeHtml,
+} from "./discover.ts";
 import {
   BlockedUrlError,
   type FetchUrlOptions,
-  guardedFetch,
+  guardedFetchWithUrl,
   parseFetchableUrl,
   parseSelfHosts,
   readCappedText,
   type ResolveDns,
   resolveSelfAddresses,
 } from "./egress.ts";
+import {
+  computeFeedEtag,
+  DEFAULT_MAX_ARTICLES,
+  exportFeedAs,
+  FEED_CONTENT_TYPES,
+  type FeedFormat,
+  MAX_ALLOWED_ARTICLES,
+  processFeedWithDiagnostics,
+} from "./feed.ts";
 import { sanitizeForLog } from "./log-sanitize.ts";
+import { handleMcpRequest } from "./mcp.ts";
+import {
+  buildExpandedFeedUrl,
+  MAX_OPML_BYTES,
+  rewriteOpml,
+} from "./opml.ts";
+import { renderArticlePage } from "./templates/article.ts";
+import { CLIENT_SCRIPT } from "./templates/client.ts";
+import { index } from "./templates/index.ts";
+import { renderOpmlPage } from "./templates/opml.ts";
+import {
+  renderDiscoveryPage,
+  renderPreviewPage,
+} from "./templates/preview.ts";
 
-// The most feed document we will read, decompressed. A feed that arrives larger than this is refused
-// rather than buffered and parsed (full-rss-apm).
+// The most feed document we will read, decompressed (full-rss-apm).
 const MAX_FEED_BYTES = 2 * 1024 * 1024;
-// The full feed, including DNS, redirects, body reads and up to ten sequential article expansions,
-// has one budget in addition to each outbound fetch's per-hop timeout.
+// Aggregate whole-request deadline in addition to each outbound fetch's 10s per-hop timeout.
 const REQUEST_TIMEOUT_MS = 30_000;
+/** Feed Cache API TTL in seconds (5 minutes fresh + 10 minutes stale-while-revalidate). */
+export const FEED_CACHE_TTL_SECONDS = 300;
+const FEED_CACHE_SWR_SECONDS = 600;
+
+/** Minimal interface matching Cloudflare Workers' native `RateLimit` binding. */
+export type RateLimiter = {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+};
 
 /** Runtime dependencies and options injected by Cloudflare Workers (or tests). */
 export type HandleRequestOptions = {
@@ -49,8 +84,10 @@ export type HandleRequestOptions = {
   dnsCache?: Map<string, string[]>;
   /** Optional custom DNS resolver (primarily for tests). */
   resolveDns?: ResolveDns;
-  /** Optional Cloudflare Cache API store for expanded RSS responses. */
+  /** Optional Cloudflare Cache API store for expanded feed responses. */
   feedCache?: Cache;
+  /** Optional Cloudflare Rate Limiting binding protecting outbound-fetching routes. */
+  rateLimiter?: RateLimiter;
   /** Optional waitUntil callback for background cache writes (bound to ctx.waitUntil). */
   waitUntil?: (promise: Promise<unknown>) => void;
   /** Override aggregate request timeout in ms. */
@@ -59,15 +96,8 @@ export type HandleRequestOptions = {
   structuredLogs?: boolean;
 };
 
-// Where this service names ITSELF. `req.url` cannot do it: it is built from the client's `Host` header (and an
-// absolute-form request line overrides it), so a client sending `Host: attacker.example` made the
-// self-expansion guard compare against the attacker's host and the amplification loop reopened (full-rss-647).
-// Comma/whitespace-separated `host`, `host:port` or origin; every deployment that expands feeds should set it.
 const SELF_HOSTS_ENV = "FULL_RSS_SELF_HOSTS";
-// How long this service's own resolved addresses are reused. They change only on a redeploy, and one lookup
-// per request would put a DNS round trip on the path of every expansion.
 const SELF_ADDRESS_TTL_MS = 5 * 60_000;
-// A failed lookup is retried soon rather than cached as "this service has no addresses".
 const SELF_ADDRESS_RETRY_MS = 30_000;
 
 let configuredRaw: string | null | undefined;
@@ -112,15 +142,6 @@ const logError = (
   }
 };
 
-/**
- * The configured self hosts, re-parsed only when the environment value changes (so a suite can set it).
- *
- * PARSE FIRST, ASSIGN AFTER. Caching the raw value before parsing it made a malformed configuration throw once
- * and then quietly return the previous (empty) origins, because the second read matched the cache key and
- * skipped the parse - i.e. the value the process would then guard with was "this service has no configured
- * hosts", which falls back to the client-chosen Host header, the very hole this configuration exists to close
- * (full-rss-4rs). A malformed value must throw on every read.
- */
 const selfOriginsFromConfig = (explicitRaw?: string): string[] => {
   const raw = explicitRaw !== undefined
     ? explicitRaw
@@ -132,21 +153,11 @@ const selfOriginsFromConfig = (explicitRaw?: string): string[] => {
   return parsed;
 };
 
-/**
- * Parse the configured self hosts now, and throw if they are malformed. `worker.ts` calls this before
- * handling any request so a typo fails loudly rather than silently falling back to the client's Host header
- * (full-rss-7mo / full-rss-4rs).
- */
 export const validateSelfHostsConfig = (explicitRaw?: string): string[] =>
   selfOriginsFromConfig(explicitRaw);
 
 let warnedUnconfigured = false;
 
-/**
- * The hosts this service answers on. Configuration wins; the origin the request arrived on is only a
- * development fallback when nothing is configured, and it says so in the log once, because in that mode a
- * client-chosen `Host` decides what "this service" means (full-rss-647).
- */
 const selfOriginsFor = (
   req: Request,
   options?: HandleRequestOptions,
@@ -167,23 +178,10 @@ let selfAddressCache:
   | { key: string; addresses: string[] | null; expiresAt: number }
   | undefined;
 
-/**
- * This service's own addresses, for the IP-LITERAL spelling of it only (cached, best effort). A target's
- * resolved answers are never compared against these - see resolveSelfAddresses for why a shared CDN address
- * cannot establish identity (full-rss-og0).
- *
- * `null` means "this deployment has addresses, but not ones we could learn" - a failed lookup, no resolver
- * at all, or ANY ONE configured host that could not be resolved, because a partial answer would look complete
- * here and leave the failing host's own IP-literal spelling unguarded (full-rss-0b2). egress.ts treats that
- * as a reason to refuse an IP-literal target instead of letting one through
- * unexamined (full-rss-pxq). It is named rather than spelled as an empty array because an empty array is what a
- * caller passes when it supplies no self-identity at all, and that is a different claim.
- */
 const selfAddressesFor = async (
   origins: readonly string[],
   options?: HandleRequestOptions,
 ): Promise<string[] | null> => {
-  // Custom resolvers (used by tests) bypass the process-wide cache so each test sees its own resolver.
   const useCache = options?.resolveDns == null;
   const key = origins.join(",");
   const now = Date.now();
@@ -204,8 +202,6 @@ const selfAddressesFor = async (
   }
   const known = addresses != null && addresses.length > 0 ? addresses : null;
   if (known == null) {
-    // Once per cache fill, not once per request: this is a degraded mode that changes what the service
-    // answers (IP-literal targets are refused), so it must not be silent (full-rss-pxq).
     logError(
       `Could not determine this service's own addresses (${key}); IP-literal targets are refused until the lookup succeeds. Set ${SELF_HOSTS_ENV} to hostnames that resolve, or to the literals themselves.`,
       options?.structuredLogs,
@@ -222,70 +218,180 @@ const selfAddressesFor = async (
   return known;
 };
 
-// Every rendered page (including errors and the deadline retry page) uses the same policy. The index has
-// one inline style and no scripts; allow that style without allowing any script or external resource.
-//
-// This is the policy, not a page's policy: every response this service writes carries it, and only the
-// content type changes with the body (see textResponse below).
-const HTML_HEADERS = {
-  "content-type": "text/html; charset=utf-8",
-  "content-security-policy":
-    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+// Hardened headers shared across every response leaving this origin.
+const BASE_SECURITY_HEADERS = {
   "x-content-type-options": "nosniff",
   "x-frame-options": "DENY",
   "referrer-policy": "no-referrer",
 };
 
-// The RSS document is served to feed readers, so it carries no HTML policy - but it still leaves this origin,
-// and a browser that opens it directly must not sniff it into something executable or frame this service.
-// Same reason as HTML_HEADERS: the factory's feed-response finding (full-rss-bxs).
+// Standard HTML pages: zero inline scripts (`script-src 'self'` allows `/app.js` only), no external framing.
+const HTML_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "content-security-policy":
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  ...BASE_SECURITY_HEADERS,
+};
+
+// Reader & preview pages: also allow sanitized publisher http(s) images while keeping zero referrer leakage.
+const PREVIEW_HTML_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "content-security-policy":
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src https: http:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  ...BASE_SECURITY_HEADERS,
+};
+
 const FEED_HEADERS = {
   "content-type": "application/rss+xml",
   "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
-  "x-content-type-options": "nosniff",
-  "x-frame-options": "DENY",
-  "referrer-policy": "no-referrer",
+  ...BASE_SECURITY_HEADERS,
+};
+
+const JSON_HEADERS = {
+  "content-type": "application/json; charset=utf-8",
+  "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+  ...BASE_SECURITY_HEADERS,
+};
+
+const SCRIPT_HEADERS = {
+  "content-type": "text/javascript; charset=utf-8",
+  "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+  "cache-control": "public, max-age=3600",
+  ...BASE_SECURITY_HEADERS,
 };
 
 const htmlResponse = async (
   message: string | undefined,
   status = 200,
+  prefillUrl?: string,
+  headOnly = false,
 ): Promise<Response> =>
-  new Response(await index(message), { status, headers: HTML_HEADERS });
+  new Response(
+    headOnly ? null : await index(message, { url: prefillUrl }),
+    { status, headers: HTML_HEADERS },
+  );
 
-/*
-  The one response whose body is not a document: a rejection is one line of plain text, so it says so in its
-  content type instead of pretending to be HTML - but it still leaves this origin, so it carries the same
-  hardened policy every other response carries (full-rss-cl4). It used to be a bare
-  `new Response("Method not allowed", { status: 405 })`: the only response a browser could sniff into another
-  type or frame, and the factory finding tm-response-header-invariant-bypass is exactly that gap between the
-  header sets a page and a feed got and the one nothing gave.
-*/
-const textResponse = (message: string, status: number): Response =>
+const streamHtmlResponse = async (
+  streamPromise: Promise<ReadableStream<Uint8Array>>,
+  status = 200,
+  headers: Record<string, string> = HTML_HEADERS,
+  headOnly = false,
+): Promise<Response> => {
+  const stream = await streamPromise;
+  if (headOnly) {
+    await stream.cancel();
+    return new Response(null, { status, headers });
+  }
+  return new Response(stream, { status, headers });
+};
+
+const textResponse = (
+  message: string,
+  status: number,
+  extraHeaders?: Record<string, string>,
+): Response =>
   new Response(message, {
     status,
-    headers: { ...HTML_HEADERS, "content-type": "text/plain; charset=utf-8" },
+    headers: {
+      ...HTML_HEADERS,
+      "content-type": "text/plain; charset=utf-8",
+      ...extraHeaders,
+    },
   });
 
-const handleFeedRequest = async (
+const parseFormatParam = (raw: string | null): FeedFormat => {
+  switch ((raw ?? "").trim().toLowerCase()) {
+    case "atom":
+      return "atom";
+    case "json":
+      return "json";
+    case "md":
+    case "markdown":
+      return "md";
+    case "rss":
+    default:
+      return "rss";
+  }
+};
+
+const parseBoolParam = (
+  params: URLSearchParams,
+  name: string,
+  defaultValue: boolean,
+): boolean => {
+  const values = params.getAll(name);
+  if (values.length === 0) return defaultValue;
+  const last = values[values.length - 1].trim().toLowerCase();
+  if (last === "0" || last === "false" || last === "no" || last === "off") {
+    return false;
+  }
+  if (last === "1" || last === "true" || last === "yes" || last === "on") {
+    return true;
+  }
+  return defaultValue;
+};
+
+const parseLimitParam = (raw: string | null): number => {
+  if (!raw) return DEFAULT_MAX_ARTICLES;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n)) return DEFAULT_MAX_ARTICLES;
+  return Math.max(1, Math.min(MAX_ALLOWED_ARTICLES, n));
+};
+
+const parseModeParam = (raw: string | null): ExtractMode =>
+  (raw ?? "").trim().toLowerCase() === "full" ? "full" : "article";
+
+const matchesIfNoneMatch = (
+  header: string | null,
+  etag: string,
+): boolean => {
+  if (!header) return false;
+  if (header.trim() === "*") return true;
+  const normalize = (tag: string) => tag.trim().replace(/^W\//i, "");
+  const expected = normalize(etag);
+  return header.split(",").some((part) => normalize(part) === expected);
+};
+
+const clientKeyForRateLimit = (req: Request): string => {
+  const cfIp = req.headers.get("cf-connecting-ip")?.trim();
+  if (cfIp) return cfIp;
+  const xff = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  if (xff) return xff;
+  return "anonymous";
+};
+
+const checkRateLimit = async (
   req: Request,
-  signal: AbortSignal,
   options?: HandleRequestOptions,
-): Promise<Response> => {
-  if (req.method !== "GET") {
-    return textResponse("Method not allowed", 405);
+): Promise<boolean> => {
+  if (!options?.rateLimiter) return true;
+  try {
+    const outcome = await options.rateLimiter.limit({
+      key: clientKeyForRateLimit(req),
+    });
+    return outcome.success;
+  } catch (e) {
+    logError(`Rate limiter check failed: ${e}`, options?.structuredLogs);
+    return true;
   }
+};
 
-  const { searchParams } = new URL(req.url);
-  const url = searchParams.get("url");
-
-  if (!url) {
-    return htmlResponse(undefined);
+/** Build the canonical service origin from trusted config (`FULL_RSS_SELF_HOSTS`), never a spoofed Host. */
+const trustedServiceOrigin = (
+  req: Request,
+  selfOrigins: readonly string[],
+  configured: boolean,
+): string => {
+  if (configured && selfOrigins.length > 0) {
+    return selfOrigins[0];
   }
+  return new URL(req.url).origin;
+};
 
-  // The hosts this service answers on, AND the addresses they resolve to, and nothing here may fetch either: a
-  // feed or article URL that points back at us is this service expanding itself, ten items at a time
-  // (full-rss-qxz). Both come from configuration, never from the request - see SELF_HOSTS_ENV (full-rss-647).
+const buildEgressContext = async (
+  req: Request,
+  options?: HandleRequestOptions,
+) => {
   const { origins: selfOrigins, configured: selfHostsConfigured } =
     selfOriginsFor(req, options);
   const selfAddresses = await selfAddressesFor(selfOrigins, options);
@@ -295,36 +401,468 @@ const handleFeedRequest = async (
     resolveDns: options?.resolveDns,
     dnsCache: options?.dnsCache,
   };
+  const serviceOrigin = trustedServiceOrigin(
+    req,
+    selfOrigins,
+    selfHostsConfigured,
+  );
+  return { selfOrigins, selfHostsConfigured, egressOptions, serviceOrigin };
+};
 
-  // What we may fetch is egress.ts's decision: a typo keeps the historical 400, a target this service must
-  // not fetch (private network, localhost, credentials, non-http) gets its own 403 (full-rss-apm).
+const handleOpmlPost = async (
+  req: Request,
+  serviceOrigin: string,
+): Promise<Response> => {
+  let rawBody: string;
+  try {
+    rawBody = await readCappedText(req as unknown as Response, MAX_OPML_BYTES);
+  } catch {
+    return await streamHtmlResponse(
+      renderOpmlPage(
+        serviceOrigin,
+        "OPML document exceeds the 2 MiB size limit.",
+      ),
+      413,
+    );
+  }
+
+  const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+  let opmlXml = rawBody;
+  let format: FeedFormat = "rss";
+  let images = true;
+  let links = true;
+  let limit = DEFAULT_MAX_ARTICLES;
+  let mode: ExtractMode = "article";
+
+  if (ct.includes("application/x-www-form-urlencoded")) {
+    const params = new URLSearchParams(rawBody);
+    opmlXml = params.get("opml") ?? "";
+    format = parseFormatParam(params.get("format"));
+    images = parseBoolParam(params, "images", true);
+    links = parseBoolParam(params, "links", true);
+    limit = parseLimitParam(params.get("limit"));
+    mode = parseModeParam(params.get("mode"));
+  }
+
+  if (!opmlXml.trim()) {
+    return await streamHtmlResponse(
+      renderOpmlPage(serviceOrigin, "Please provide OPML XML content."),
+      400,
+    );
+  }
+
+  try {
+    const result = rewriteOpml(opmlXml, {
+      serviceOrigin,
+      format,
+      images,
+      links,
+      limit,
+      mode,
+    });
+    return new Response(result.xml, {
+      status: 200,
+      headers: {
+        ...FEED_HEADERS,
+        "content-type": "text/x-opml; charset=utf-8",
+        "content-disposition":
+          'attachment; filename="fullrss-subscriptions.opml"',
+        "x-fullrss-opml-total": String(result.totalFeeds),
+        "x-fullrss-opml-wrapped": String(result.wrappedCount),
+      },
+    });
+  } catch (e) {
+    return await streamHtmlResponse(
+      renderOpmlPage(
+        serviceOrigin,
+        e instanceof Error ? e.message : "Could not parse OPML document.",
+      ),
+      400,
+    );
+  }
+};
+
+const handleRoutedRequest = async (
+  req: Request,
+  signal: AbortSignal,
+  options?: HandleRequestOptions,
+): Promise<Response> => {
+  const parsedReqUrl = new URL(req.url);
+  const { pathname, searchParams } = parsedReqUrl;
+  const isHead = req.method === "HEAD";
+  const isGetOrHead = req.method === "GET" || isHead;
+
+  // Static progressive-enhancement script (`/app.js`).
+  if (pathname === "/app.js") {
+    if (!isGetOrHead) return textResponse("Method not allowed", 405);
+    return new Response(isHead ? null : CLIENT_SCRIPT, {
+      status: 200,
+      headers: SCRIPT_HEADERS,
+    });
+  }
+
+  // Streamable HTTP MCP endpoint (`/mcp`).
+  if (pathname === "/mcp") {
+    if (req.method === "POST") {
+      if (!(await checkRateLimit(req, options))) {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32029,
+              message: "Rate limit exceeded. Please retry in 60 seconds.",
+            },
+          }),
+          {
+            status: 429,
+            headers: { ...JSON_HEADERS, "retry-after": "60" },
+          },
+        );
+      }
+    }
+    const { egressOptions, serviceOrigin } = await buildEgressContext(
+      req,
+      options,
+    );
+    return await handleMcpRequest(req, {
+      signal,
+      egressOptions,
+      articleCache: options?.articleCache,
+      inFlight: options?.inFlight,
+      structuredLogs: options?.structuredLogs,
+      serviceOrigin,
+    });
+  }
+
+  // OPML bulk converter (`/opml`).
+  if (pathname === "/opml") {
+    const { origins, configured } = selfOriginsFor(req, options);
+    const serviceOrigin = trustedServiceOrigin(req, origins, configured);
+    if (isGetOrHead) {
+      return await streamHtmlResponse(
+        renderOpmlPage(serviceOrigin),
+        200,
+        HTML_HEADERS,
+        isHead,
+      );
+    }
+    if (req.method === "POST") {
+      return await handleOpmlPost(req, serviceOrigin);
+    }
+    return textResponse("Method not allowed", 405);
+  }
+
+  // All remaining endpoints accept GET and HEAD only.
+  if (!isGetOrHead) {
+    return textResponse("Method not allowed", 405);
+  }
+
+  // Single-article reader (`/article`).
+  if (pathname === "/article") {
+    const url = searchParams.get("url")?.trim() ?? "";
+    const { egressOptions, serviceOrigin } = await buildEgressContext(
+      req,
+      options,
+    );
+    const images = parseBoolParam(searchParams, "images", true);
+    const links = parseBoolParam(searchParams, "links", true);
+    const mode = parseModeParam(searchParams.get("mode"));
+    const format = (searchParams.get("format") ?? "html").trim().toLowerCase();
+
+    if (!url) {
+      return await streamHtmlResponse(
+        renderArticlePage({ serviceOrigin, images, links, mode }),
+        200,
+        HTML_HEADERS,
+        isHead,
+      );
+    }
+
+    if (!(await checkRateLimit(req, options))) {
+      return textResponse("Rate limit exceeded. Please retry shortly.", 429, {
+        "retry-after": "60",
+      });
+    }
+
+    try {
+      await parseFetchableUrl(url, egressOptions);
+    } catch (e) {
+      if (e instanceof BlockedUrlError) {
+        return await streamHtmlResponse(
+          renderArticlePage({
+            serviceOrigin,
+            url,
+            images,
+            links,
+            mode,
+            warning:
+              "This URL cannot be fetched: only public http(s) addresses are supported, not private, local or reserved networks - and not this service itself.",
+          }),
+          403,
+          HTML_HEADERS,
+          isHead,
+        );
+      }
+      return await streamHtmlResponse(
+        renderArticlePage({
+          serviceOrigin,
+          url,
+          images,
+          links,
+          mode,
+          warning: "Invalid URL parameter. Please enter a valid http(s) URL.",
+        }),
+        400,
+        HTML_HEADERS,
+        isHead,
+      );
+    }
+
+    try {
+      const fallbackStore: ArticleCache = options?.articleCache ?? {
+        getBytes: () => Promise.resolve(null),
+        putBytes: () => Promise.resolve(),
+      };
+      const article = await fetchArticle(url, signal, fallbackStore, {
+        ...egressOptions,
+        inFlight: options?.inFlight,
+        structuredLogs: options?.structuredLogs,
+        images,
+        links,
+        mode,
+      });
+
+      if (format === "md" || format === "markdown") {
+        const etag = `W/"${sha256Hex(article.markdown).slice(0, 24)}"`;
+        const headers = {
+          ...FEED_HEADERS,
+          "content-type": "text/markdown; charset=utf-8",
+          etag,
+          "x-fullrss-cache": article.cacheStatus,
+        };
+        if (matchesIfNoneMatch(req.headers.get("if-none-match"), etag)) {
+          return new Response(null, { status: 304, headers });
+        }
+        return new Response(isHead ? null : article.markdown, {
+          status: 200,
+          headers,
+        });
+      }
+
+      if (format === "json") {
+        const payload = JSON.stringify(
+          {
+            url: article.finalUrl,
+            title: article.title,
+            wordCount: article.wordCount,
+            cacheStatus: article.cacheStatus,
+            markdown: article.markdown,
+            html: article.html,
+          },
+          null,
+          2,
+        );
+        return new Response(isHead ? null : payload, {
+          status: 200,
+          headers: { ...JSON_HEADERS, "x-fullrss-cache": article.cacheStatus },
+        });
+      }
+
+      return await streamHtmlResponse(
+        renderArticlePage({
+          serviceOrigin,
+          url,
+          article,
+          images,
+          links,
+          mode,
+        }),
+        200,
+        PREVIEW_HTML_HEADERS,
+        isHead,
+      );
+    } catch (e) {
+      if (e instanceof BlockedUrlError) {
+        return await streamHtmlResponse(
+          renderArticlePage({
+            serviceOrigin,
+            url,
+            images,
+            links,
+            mode,
+            warning:
+              "This article redirected to a URL that cannot be fetched (a private, local or reserved network address, or this service itself).",
+          }),
+          403,
+          HTML_HEADERS,
+          isHead,
+        );
+      }
+      logError(`Failed to extract article: ${e}`, options?.structuredLogs);
+      return await streamHtmlResponse(
+        renderArticlePage({
+          serviceOrigin,
+          url,
+          images,
+          links,
+          mode,
+          warning: "Could not fetch or extract this article. Please check the URL.",
+        }),
+        500,
+        HTML_HEADERS,
+        isHead,
+      );
+    }
+  }
+
+  // Feed autodiscovery endpoint (`/discover`).
+  if (pathname === "/discover") {
+    const url = searchParams.get("url")?.trim() ?? "";
+    if (!url) {
+      return await htmlResponse(undefined, 200, undefined, isHead);
+    }
+    if (!(await checkRateLimit(req, options))) {
+      return textResponse("Rate limit exceeded. Please retry shortly.", 429, {
+        "retry-after": "60",
+      });
+    }
+    const { egressOptions, serviceOrigin } = await buildEgressContext(
+      req,
+      options,
+    );
+    const wantsJson = searchParams.get("format") === "json" ||
+      (req.headers.get("accept") ?? "").includes("application/json");
+
+    try {
+      await parseFetchableUrl(url, egressOptions);
+    } catch (e) {
+      const status = e instanceof BlockedUrlError ? 403 : 400;
+      const msg = e instanceof BlockedUrlError
+        ? "This URL cannot be fetched: only public http(s) addresses are supported, not private, local or reserved networks - and not this service itself."
+        : "Invalid URL parameter. Please enter a valid URL e.g, https://paul.kinlan.me";
+      if (wantsJson) {
+        return new Response(JSON.stringify({ error: msg }), {
+          status,
+          headers: JSON_HEADERS,
+        });
+      }
+      return await htmlResponse(msg, status, url, isHead);
+    }
+
+    try {
+      const discovery = await discoverFeeds(url, { ...egressOptions, signal });
+      if (wantsJson) {
+        return new Response(
+          isHead ? null : JSON.stringify(discovery, null, 2),
+          { status: 200, headers: JSON_HEADERS },
+        );
+      }
+      return await streamHtmlResponse(
+        renderDiscoveryPage(discovery, serviceOrigin),
+        200,
+        HTML_HEADERS,
+        isHead,
+      );
+    } catch (e) {
+      if (e instanceof BlockedUrlError) {
+        const msg =
+          "This URL redirected to a URL that cannot be fetched (a private, local or reserved network address, or this service itself).";
+        if (wantsJson) {
+          return new Response(JSON.stringify({ error: msg }), {
+            status: 403,
+            headers: JSON_HEADERS,
+          });
+        }
+        return await htmlResponse(msg, 403, url, isHead);
+      }
+      logError(`Failed to discover feeds: ${e}`, options?.structuredLogs);
+      const msg = "There was an error scanning this website for feeds.";
+      if (wantsJson) {
+        return new Response(JSON.stringify({ error: msg }), {
+          status: 500,
+          headers: JSON_HEADERS,
+        });
+      }
+      return await htmlResponse(msg, 500, url, isHead);
+    }
+  }
+
+  // Feed expansion (`/`) and interactive feed preview (`/preview`).
+  const isPreview = pathname === "/preview";
+  if (pathname !== "/" && !isPreview) {
+    return await htmlResponse(
+      "Page not found. Enter a feed or website URL below.",
+      404,
+      undefined,
+      isHead,
+    );
+  }
+
+  const url = searchParams.get("url");
+  if (!url) {
+    return await htmlResponse(undefined, 200, undefined, isHead);
+  }
+
+  if (!(await checkRateLimit(req, options))) {
+    if (isPreview) {
+      return await htmlResponse(
+        "Rate limit exceeded. Please wait a minute and try again.",
+        429,
+        url,
+        isHead,
+      );
+    }
+    return textResponse("Rate limit exceeded. Please retry in 60 seconds.", 429, {
+      "retry-after": "60",
+    });
+  }
+
+  const format = parseFormatParam(searchParams.get("format"));
+  const images = parseBoolParam(searchParams, "images", true);
+  const links = parseBoolParam(searchParams, "links", true);
+  const limit = parseLimitParam(searchParams.get("limit"));
+  const mode = parseModeParam(searchParams.get("mode"));
+  const force = parseBoolParam(searchParams, "force", false);
+  const autodiscover = parseBoolParam(searchParams, "autodiscover", true);
+
+  const { selfHostsConfigured, egressOptions, serviceOrigin } =
+    await buildEgressContext(req, options);
+
   let target: URL;
   try {
     target = await parseFetchableUrl(url, egressOptions);
   } catch (e) {
     if (e instanceof BlockedUrlError) {
-      return htmlResponse(
+      return await htmlResponse(
         "This URL cannot be fetched: only public http(s) addresses are supported, not private, local or reserved networks - and not this service itself.",
         403,
+        url,
+        isHead,
       );
     }
-    return htmlResponse(
+    return await htmlResponse(
       "Invalid URL parameter. Please enter a valid URL e.g, https://paul.kinlan.me/index.xml",
       400,
+      url,
+      isHead,
     );
   }
 
-  // Only consult the Cloudflare Cache API AFTER parseFetchableUrl succeeds AND when FULL_RSS_SELF_HOSTS is
-  // explicitly configured (so the egress policy is stable across requests). Key includes the SHA-256 of the
-  // egress policy so different policies can never share a cached expanded feed.
-  const feedCache = selfHostsConfigured ? options?.feedCache : undefined;
+  // Consult Cloudflare Cache API for raw feed requests AFTER parseFetchableUrl succeeds.
+  const feedCache = !isPreview && selfHostsConfigured
+    ? options?.feedCache
+    : undefined;
   let feedCacheKey: Request | undefined;
   if (feedCache != null) {
     const policyHash = sha256Hex(computePolicyKey(egressOptions));
+    const variant = `${computeExtractVariantKey({ mode, images, links })}&fmt=${format}&lim=${limit}&f=${
+      force ? "1" : "0"
+    }`;
     feedCacheKey = new Request(
-      `https://full-rss.cache.internal/v1/feed?url=${
+      `https://full-rss.cache.internal/v2/feed?url=${
         encodeURIComponent(target.href)
-      }&policy=${policyHash}`,
+      }&policy=${policyHash}&v=${encodeURIComponent(variant)}`,
       { method: "GET" },
     );
     try {
@@ -333,58 +871,121 @@ const handleFeedRequest = async (
         logInfo(
           `Serving cached feed for ${url}`,
           options?.structuredLogs,
-          { cache: "HIT" },
+          { cache: "HIT", format },
         );
         const headers = new Headers(FEED_HEADERS);
-        const cacheControl = cached.headers.get("cache-control");
-        if (cacheControl != null) {
-          headers.set("cache-control", cacheControl);
+        headers.set(
+          "content-type",
+          cached.headers.get("content-type") ?? FEED_CONTENT_TYPES[format],
+        );
+        for (
+          const passthrough of [
+            "cache-control",
+            "etag",
+            "x-fullrss-format",
+            "x-fullrss-expanded",
+            "x-fullrss-cached",
+            "x-fullrss-fallback",
+          ]
+        ) {
+          const val = cached.headers.get(passthrough);
+          if (val != null) headers.set(passthrough, val);
+        }
+        headers.set("x-fullrss-cache", "HIT");
+
+        const cachedEtag = headers.get("etag");
+        if (
+          cachedEtag != null &&
+          matchesIfNoneMatch(req.headers.get("if-none-match"), cachedEtag)
+        ) {
+          await cached.body?.cancel();
+          return new Response(null, { status: 304, headers });
+        }
+        if (isHead) {
+          await cached.body?.cancel();
+          return new Response(null, { status: 200, headers });
         }
         return new Response(cached.body, { status: 200, headers });
       }
     } catch (e) {
-      logError(
-        `Failed to read feed cache: ${e}`,
-        options?.structuredLogs,
-      );
+      logError(`Failed to read feed cache: ${e}`, options?.structuredLogs);
     }
   }
 
   logInfo(`Fetching feed from ${url}`, options?.structuredLogs);
 
-  // guardedFetch re-validates every redirect hop and bounds each request in time; readCappedText bounds
-  // the document in memory. A timeout, an unreachable host or an oversized feed all land in the catch.
   let feedXml: string;
+  let resolvedFeedUrl = target.href;
+  let discoveredFrom: string | undefined;
+
   try {
     signal.throwIfAborted();
-    const feedResponse = await guardedFetch(target, {
-      signal,
-      ...egressOptions,
-    });
+    const { response: feedResponse, finalUrl } = await guardedFetchWithUrl(
+      target,
+      { signal, ...egressOptions },
+    );
     if (!feedResponse.ok) {
-      // Release the upstream socket before answering (tm-unreleased-upstream-body): an unconsumed body
-      // pins the pooled connection until GC, and under load a run of 404/500 upstreams would hold sockets
-      // for responses nobody reads. The article path (content.ts) and the redirect hops (egress.ts) cancel
-      // for the same reason; this was the one return that did not.
       await feedResponse.body?.cancel();
-      return htmlResponse(
+      return await htmlResponse(
         "There was an error fetching the feed. Please check the URL",
         500,
+        url,
+        isHead,
       );
     }
-    feedXml = await readCappedText(feedResponse, MAX_FEED_BYTES);
+    resolvedFeedUrl = finalUrl.href;
+    const rawBody = await readCappedText(feedResponse, MAX_FEED_BYTES);
+    const upstreamCt = feedResponse.headers.get("content-type");
+
+    if (autodiscover && looksLikeHtml(upstreamCt, rawBody)) {
+      const discovery = discoverFeedsFromHtml(rawBody, finalUrl.href);
+      if (isPreview && discovery.feeds.length !== 1) {
+        return await streamHtmlResponse(
+          renderDiscoveryPage(discovery, serviceOrigin),
+          200,
+          HTML_HEADERS,
+          isHead,
+        );
+      }
+      if (discovery.feeds.length >= 1) {
+        discoveredFrom = finalUrl.href;
+        const chosenUrl = discovery.feeds[0].url;
+        const second = await guardedFetchWithUrl(chosenUrl, {
+          signal,
+          ...egressOptions,
+        });
+        if (!second.response.ok) {
+          await second.response.body?.cancel();
+          return await htmlResponse(
+            "There was an error fetching the discovered feed. Please check the URL",
+            500,
+            url,
+            isHead,
+          );
+        }
+        resolvedFeedUrl = second.finalUrl.href;
+        feedXml = await readCappedText(second.response, MAX_FEED_BYTES);
+      } else {
+        feedXml = rawBody;
+      }
+    } else {
+      feedXml = rawBody;
+    }
   } catch (e) {
     if (e instanceof BlockedUrlError) {
-      // The feed redirected somewhere this service must not follow.
-      return htmlResponse(
+      return await htmlResponse(
         "This feed redirected to a URL that cannot be fetched (a private, local or reserved network address, or this service itself).",
         403,
+        url,
+        isHead,
       );
     }
     logError(`Failed to fetch the feed: ${e}`, options?.structuredLogs);
-    return htmlResponse(
+    return await htmlResponse(
       "There was an error fetching the feed. Please check the URL",
       500,
+      url,
+      isHead,
     );
   }
 
@@ -395,32 +996,96 @@ const handleFeedRequest = async (
       ...egressOptions,
       inFlight: options?.inFlight,
       structuredLogs: options?.structuredLogs,
+      images,
+      links,
+      mode,
     };
-    const fullFeed = await processFeed(
+    const { feed: fullFeed, diagnostics } = await processFeedWithDiagnostics(
       feed,
       signal,
-      contentOptions,
+      {
+        ...contentOptions,
+        maxArticles: limit,
+        force,
+      },
       options?.articleCache,
     );
     signal.throwIfAborted();
 
-    const headers = feedCache != null
-      ? {
-        ...FEED_HEADERS,
-        "cache-control": `public, max-age=${ARTICLE_CACHE_TTL_SECONDS}`,
-      }
-      : FEED_HEADERS;
-    const response = new Response(exportFeed(fullFeed), { headers });
+    logInfo(`Expanded feed ${resolvedFeedUrl}`, options?.structuredLogs, {
+      cache: "MISS",
+      format,
+      totalItems: diagnostics.totalItems,
+      expandedCount: diagnostics.expandedCount,
+      cachedCount: diagnostics.cachedCount,
+      skippedFullCount: diagnostics.skippedFullCount,
+      fallbackCount: diagnostics.fallbackCount,
+      durationMs: diagnostics.durationMs,
+    });
+
+    if (isPreview) {
+      return await streamHtmlResponse(
+        renderPreviewPage({
+          serviceOrigin,
+          feedUrl: resolvedFeedUrl,
+          discoveredFrom,
+          channelTitle: fullFeed.title?.value || resolvedFeedUrl,
+          channelDescription: fullFeed.description,
+          channelLink: fullFeed.links?.[0],
+          format,
+          images,
+          links,
+          limit,
+          mode,
+          diagnostics,
+        }),
+        200,
+        PREVIEW_HTML_HEADERS,
+        isHead,
+      );
+    }
+
+    const selfFeedUrl = buildExpandedFeedUrl(serviceOrigin, resolvedFeedUrl, {
+      format,
+      images,
+      links,
+      limit,
+      mode,
+    });
+    const exported = exportFeedAs(fullFeed, format, {
+      images,
+      links,
+      selfFeedUrl,
+    });
+    const etag = computeFeedEtag(exported.body, format);
+
+    const headers: Record<string, string> = {
+      ...FEED_HEADERS,
+      "content-type": exported.contentType,
+      etag,
+      "x-fullrss-format": format,
+      "x-fullrss-expanded": String(
+        diagnostics.expandedCount + diagnostics.cachedCount,
+      ),
+      "x-fullrss-cached": String(diagnostics.cachedCount),
+      "x-fullrss-fallback": String(diagnostics.fallbackCount),
+      "x-fullrss-cache": "MISS",
+    };
+    if (feedCache != null) {
+      headers["cache-control"] =
+        `public, max-age=${FEED_CACHE_TTL_SECONDS}, stale-while-revalidate=${FEED_CACHE_SWR_SECONDS}`;
+    }
+
+    const fullResponse = new Response(exported.body, { status: 200, headers });
 
     if (feedCache != null && feedCacheKey != null) {
-      const putPromise = feedCache.put(feedCacheKey, response.clone()).catch(
-        (e) => {
+      const putPromise = feedCache.put(feedCacheKey, fullResponse.clone())
+        .catch((e) => {
           logError(
             `Failed to write feed cache: ${e}`,
             options?.structuredLogs,
           );
-        },
-      );
+        });
       if (options?.waitUntil != null) {
         options.waitUntil(putPromise);
       } else {
@@ -428,17 +1093,43 @@ const handleFeedRequest = async (
       }
     }
 
-    return response;
+    if (matchesIfNoneMatch(req.headers.get("if-none-match"), etag)) {
+      await fullResponse.body?.cancel();
+      return new Response(null, { status: 304, headers });
+    }
+    if (isHead) {
+      await fullResponse.body?.cancel();
+      return new Response(null, { status: 200, headers });
+    }
+    return fullResponse;
   } catch (e) {
     logError(
       `Failed to parse feed or item: ${e}`,
       options?.structuredLogs,
     );
-    return htmlResponse(
+    return await htmlResponse(
       "There was an error parsing the feed or an item in the feed. Please check the URL is a valid feed",
       500,
+      url,
+      isHead,
     );
   }
+};
+
+const needsRequestDeadline = (req: Request): boolean => {
+  const { pathname, searchParams } = new URL(req.url);
+  if (pathname === "/mcp" && req.method === "POST") return true;
+  if (
+    (req.method === "GET" || req.method === "HEAD") &&
+    (pathname === "/" ||
+      pathname === "/preview" ||
+      pathname === "/article" ||
+      pathname === "/discover") &&
+    Boolean(searchParams.get("url"))
+  ) {
+    return true;
+  }
+  return false;
 };
 
 export const handleRequest = async (
@@ -452,25 +1143,44 @@ export const handleRequest = async (
     ? requestTimeoutMsOrOptions
     : (requestTimeoutMsOrOptions.requestTimeoutMs ?? REQUEST_TIMEOUT_MS);
 
-  // The home page and method rejection do no upstream work; only expansion needs a deadline.
-  if (req.method !== "GET" || !new URL(req.url).searchParams.get("url")) {
-    return handleFeedRequest(req, new AbortController().signal, options);
+  if (!needsRequestDeadline(req)) {
+    return handleRoutedRequest(req, new AbortController().signal, options);
   }
+
+  const parsedUrl = new URL(req.url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
   let onAbort: (() => void) | undefined;
   const expired = new Promise<Response>((resolve, reject) => {
     onAbort = () => {
-      htmlResponse("This feed took too long to process. Please try again.", 504)
-        .then(resolve, reject);
+      if (parsedUrl.pathname === "/mcp") {
+        resolve(
+          new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: null,
+              error: {
+                code: -32004,
+                message: "Request timed out after deadline.",
+              },
+            }),
+            { status: 504, headers: JSON_HEADERS },
+          ),
+        );
+        return;
+      }
+      htmlResponse(
+        "This feed took too long to process. Please try again.",
+        504,
+        parsedUrl.searchParams.get("url") ?? undefined,
+        req.method === "HEAD",
+      ).then(resolve, reject);
     };
     controller.signal.addEventListener("abort", onAbort, { once: true });
   });
   try {
-    // Racing bounds even non-cancellable work (DNS, KV, parsing). The losing promise remains observed,
-    // so a late failure cannot become an unhandled rejection.
     return await Promise.race([
-      handleFeedRequest(req, controller.signal, options),
+      handleRoutedRequest(req, controller.signal, options),
       expired,
     ]);
   } finally {

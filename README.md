@@ -1,84 +1,92 @@
-# Full RSS
+# Full Feed RSS (`fullrss.dev`)
 
 **Live service:** [https://fullrss.dev](https://fullrss.dev)
 
-Full RSS is a standalone **Cloudflare Workers** service that takes any public RSS or Atom feed and returns a clean, sanitized RSS 2.0 feed containing the full content of each article.
+Full Feed RSS is a standalone **Cloudflare Workers** service that turns summary-only RSS/Atom feeds—or any website homepage—into clean, sanitized, full-text **RSS 2.0**, **Atom 1.0**, **JSON Feed 1.1**, or **Markdown**, with an editorial web previewer, single-article reader, OPML bulk converter, WebMCP form tools, and a Streamable HTTP MCP server (`/mcp`).
 
 ---
 
 ## Features
 
-- **RSS 2.0 & Atom expansion:** Parses incoming RSS and Atom feeds, fetches linked articles (up to 10 per request), and outputs a valid RSS 2.0 document carrying item authors, categories, safe links/GUIDs, and XML 1.0-clean output bounded at 200 items and 8 MiB.
-- **Clean Markdown extraction & sanitization:** Converts fetched article HTML to Markdown using `cheerio` + `turndown` (via a `@mixmark-io/domino` Workers adapter in `lib/turndown-worker.ts`), stripping navigation, headers, footers, scripts, styles, iframes, and images, then renders and sanitizes HTML with `marked` + `sanitize-html`. Both expanded articles and publisher-supplied summaries/descriptions pass through the same `sanitize-html` policy.
-- **WebMCP-enabled form:** The landing page (`GET /`) is a lightweight, zero-JS HTML form annotated with WebMCP attributes (`toolname="expand-rss-feed"`, `tooldescription`, `toolparamdescription`) so both browsers and WebMCP-capable agents can discover and invoke feed expansion natively.
-- **Two-tier Cloudflare caching:**
-  - **Workers KV (`ARTICLE_CACHE`):** Stores gzipped article Markdown for 60 seconds (`expirationTtl: 60`) under fixed 132-byte ASCII keys (`v1:<sha256(url)>:<sha256(policy)>`) that isolate entries by egress policy and verify decompressed size against a 5 MiB cap on every read.
-  - **Cloudflare Cache API (`caches.default`):** Caches `200 OK` expanded RSS 2.0 responses at the edge for 60 seconds via `ctx.waitUntil` on custom domains (such as `fullrss.dev`), keyed by normalized feed URL and egress policy hash.
-- **Structured observability:** Emits structured JSON logs with automatic credential masking, query/fragment redaction, control-character stripping, and length caps (`log-sanitize.ts`).
+- **Readability-powered article extraction (`content.ts`):** Uses `@mozilla/readability` over `linkedom/worker` (with semantic `<article>` / `<main>` fallbacks) to isolate the real article content, strip sidebars/nav/cookie banners/1×1 tracking pixels, promote lazy-loaded images (`data-src`, `data-original`, `srcset`), resolve relative image/link URLs against the post-redirect URL, preserve fenced code blocks with language hints and GFM tables, and deduplicate redundant leading `<h1>` titles.
+- **Multi-format output & conditional HTTP (`feed.ts`, `server.ts`):**
+  - Supports **RSS 2.0** (`?format=rss`, default), **Atom 1.0** (`?format=atom`), **JSON Feed 1.1** (`?format=json`), and **Markdown digests** (`?format=md`).
+  - Emits deterministic weak `ETag` headers, honors `If-None-Match` (`304 Not Modified`), and supports `HEAD` requests for polling feed readers.
+  - Bounded concurrent article fetching (`CONCURRENCY = 4`, configurable `?limit=1..15`, default `10`) plus smart skip for items whose upstream `content:encoded` is already full-text (`?force=1` to override).
+- **Website → feed autodiscovery (`discover.ts`):** Paste any website URL (such as `https://paul.kinlan.me`) into `/`, `/preview`, or `/discover` to automatically discover `<link rel="alternate">` RSS, Atom, and JSON feeds.
+- **Editorial UI, Previewer & Diagnostics (`templates/`):**
+  - Responsive light/dark UI (`prefers-color-scheme` + `light-dark()`) with zero external fonts and zero inline scripts.
+  - **`/preview?url=...`:** Interactive reader preview showing before/after summary comparisons, per-item expansion diagnostics (`expanded`, `cached`, `already full`, `fallback`, word-count delta, latency), copyable subscription URLs, and one-click reader links (`feed://`, Feedbin, Inoreader, Feedly, NewsBlur).
+  - **`/article?url=...`:** Clean single-article reader supporting HTML preview, raw Markdown (`?format=md`), and JSON (`?format=json`).
+  - **`/opml`:** Bulk OPML subscription converter that runs locally in-browser (zero server upload) with a stateless `POST /opml` server fallback.
+- **WebMCP & Remote Streamable HTTP MCP (`mcp.ts`):**
+  - Declarative WebMCP form tools (`expand-rss-feed`, `discover-feeds`, `extract-article`) for agent-capable browsers.
+  - Streamable HTTP JSON-RPC 2.0 MCP endpoint at `POST /mcp` (`GET /mcp` for capabilities) exposing `discover_feeds`, `expand_feed`, and `extract_article` behind the full SSRF guard and edge cache.
+- **Two-tier Cloudflare caching + Rate Limiting:**
+  - **Workers KV (`ARTICLE_CACHE`):** Caches gzipped extracted Markdown for **6 hours** (`expirationTtl: 21600`) under fixed 132-byte ASCII keys (`v2:<sha256(url)>:<sha256(policy|variant)>`) with capped 5 MiB decompression and re-sanitization on every read.
+  - **Cloudflare Cache API (`caches.default`):** Caches `200 OK` expanded feeds for **5 minutes** with `stale-while-revalidate=600` (`ctx.waitUntil`).
+  - **Cloudflare Rate Limiting (`RATE_LIMITER`):** 60 requests / 60 seconds per client IP across all outbound-fetching routes (`429 Too Many Requests` + `Retry-After: 60`).
 
 ---
 
 ## Security & Egress Model
 
-Fetching user-supplied feed URLs and publisher-supplied article links creates both first-order and second-order SSRF surfaces. Every outbound network request in the application passes through a single module — **`egress.ts`** — and is governed by the contract documented in [`THREAT_MODEL.md`](./THREAT_MODEL.md):
+Every outbound network request in the application routes exclusively through **`egress.ts`** and is governed by [`THREAT_MODEL.md`](./THREAT_MODEL.md):
 
 - **Single-egress invariant:** `tools/single-egress.sh` statically fails the build if any TypeScript file outside `egress.ts` (and `tests/`) references `fetch`, `WebSocket`, `EventSource`, `XMLHttpRequest`, `node:http(s)`/`net`/`tls`/`dgram`/`dns`, `undici`, `cloudflare:sockets`, or rogue listeners.
-- **Target validation:** Refuses non-`http(s)` schemes, embedded credentials, local hostnames (`localhost`, `*.localhost`, `*.local`, `*.internal`), and all private/reserved/loopback/link-local/cloud-metadata IPv4 and IPv6 ranges (including IPv4-mapped, translated, compatible, NAT64, local-use NAT64 `64:ff9b:1::/48`, 6to4, and inverted-client Teredo addresses).
-- **Fail-closed DoH DNS validation:** Queries Cloudflare DNS-over-HTTPS (`https://cloudflare-dns.com/dns-query`, RFC 8427) directly for both `A` and `AAAA` records, refusing any hostname with a private/reserved IP, a CNAME pointing to a local name, an empty answer set, or any partial/full lookup error (SERVFAIL, NXDOMAIN, timeout).
-- **Per-hop redirect & budget enforcement:** Follows redirects manually (up to 5 hops), re-validating every hop through `parseFetchableUrl`, enforcing a 10-second per-hop timeout, a 30-second aggregate request deadline, and streaming byte caps (2 MiB feeds, 5 MiB articles, 5 MiB decompressed cache entries).
-- **Self-expansion guard:** Refuses feed or article URLs pointing back at any configured host in `FULL_RSS_SELF_HOSTS` (or their resolved IP literals, failing closed on IP literals if self-addresses cannot be resolved), preventing recursive request amplification without trusting client-supplied `Host` headers.
-- **Hardened HTTP headers:** Every response (`200`, `400`, `403`, `405`, `500`, `504`) sets strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
-
-See [`THREAT_MODEL.md`](./THREAT_MODEL.md) for the full threat model and accepted residuals.
+- **SSRF & self-expansion guard:** Refuses non-`http(s)` schemes, credentials, local names (`localhost`, `*.local`, `*.internal`), private/reserved/loopback/link-local/metadata IPv4 & IPv6 ranges (including mapped, NAT64, local-use NAT64, 6to4, and Teredo), and URLs targeting `FULL_RSS_SELF_HOSTS` or their resolved IP literals.
+- **Fail-closed Cloudflare DoH validation:** Resolves both `A` and `AAAA` via `https://cloudflare-dns.com/dns-query` (RFC 8427), checking CNAME targets and failing closed on partial or full DNS errors.
+- **Per-hop redirect & memory/time budgets:** Manual redirect loop (max 5 hops, re-validated per hop), 10-second per-hop timeout, 30-second aggregate deadline, and streaming byte caps (2 MiB feeds/OPML, 5 MiB articles/decompressed cache, 64 KiB MCP bodies, 8 MiB exported feeds, 200 max items).
+- **Hardened headers & log redaction:** Strict CSP (`script-src 'self'` with zero inline scripts), `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and linear-time query/credential redaction in structured JSON logs (`log-sanitize.ts`).
 
 ---
 
-## Usage
+## Endpoints & Query Parameters
 
-### Endpoints
+| Endpoint | Methods | Description |
+| --- | --- | --- |
+| `/` | `GET`, `HEAD` | Editorial landing page & live subscription URL builder. |
+| `/?url=<URL>` | `GET`, `HEAD` | Expand an RSS/Atom feed (or auto-discover from a site URL). |
+| `/preview?url=<URL>` | `GET`, `HEAD` | Interactive feed preview, before/after comparison, diagnostics, and subscribe links. |
+| `/discover?url=<URL>` | `GET`, `HEAD` | Website → feed autodiscovery (HTML picker or `?format=json`). |
+| `/article?url=<URL>` | `GET`, `HEAD` | Single-article reader (`html` default, `?format=md`, or `?format=json`). |
+| `/opml` | `GET`, `HEAD`, `POST` | Interactive OPML bulk converter (`POST /opml` returns rewritten `.opml`). |
+| `/mcp` | `GET`, `HEAD`, `POST` | Streamable HTTP MCP server (`discover_feeds`, `expand_feed`, `extract_article`). |
+| `/app.js` | `GET`, `HEAD` | Zero-dependency, zero-network progressive enhancement script. |
 
-| Request | Description |
-| --- | --- |
-| `GET /` | Renders the HTML landing page with the WebMCP-annotated feed form. |
-| `GET /?url=<URL>` | Fetches the public RSS/Atom feed at `<URL>`, expands up to 10 articles, and returns `application/rss+xml`. |
+### Feed Query Parameters (`/?url=...` and `/preview?url=...`)
+
+| Parameter | Values | Default |
+| --- | --- | --- |
+| `format` | `rss`, `atom`, `json`, `md` | `rss` |
+| `images` | `1`, `0` | `1` (keep sanitized `http(s)` images) |
+| `links` | `1`, `0` | `1` (keep sanitized `http(s)`/`mailto:` links) |
+| `limit` | `1`–`15` | `10` |
+| `mode` | `article` (Readability), `full` (cleaned body) | `article` |
+| `force` | `1`, `0` | `0` (skip items already containing full content) |
+| `autodiscover` | `1`, `0` | `1` |
 
 ### Examples
 
 ```sh
-# Expand a public RSS feed
-curl "https://fullrss.dev/?url=https%3A%2F%2Fpaul.kinlan.me%2Findex.xml"
+# Expand a feed as RSS 2.0 (or auto-discover from a website homepage)
+curl "https://fullrss.dev/?url=https%3A%2F%2Fpaul.kinlan.me"
 
-# Verify SSRF protection (returns 403)
-curl -i "https://fullrss.dev/?url=http%3A%2F%2F127.0.0.1%2F"
+# Expand as JSON Feed 1.1 with up to 5 articles and no images
+curl "https://fullrss.dev/?url=https%3A%2F%2Fnews.ycombinator.com%2Frss&format=json&limit=5&images=0"
+
+# Extract a single article as clean Markdown
+curl "https://fullrss.dev/article?url=https%3A%2F%2Fpaul.kinlan.me%2F&format=md"
+
+# List MCP tools over Streamable HTTP
+curl -X POST "https://fullrss.dev/mcp" \
+  -H "content-type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-### Status Codes
-
-| Status | Meaning |
-| --- | --- |
-| `200` | Landing page (`text/html`) or expanded RSS 2.0 feed (`application/rss+xml`). |
-| `400` | Malformed `?url=` parameter. |
-| `403` | Blocked target (private/local/reserved IP or DNS answer, non-`http(s)` scheme, credentials, self-reference, or blocked redirect hop). |
-| `405` | Non-`GET` HTTP method. |
-| `500` | Upstream feed fetch failure, invalid feed XML, or misconfigured `FULL_RSS_SELF_HOSTS`. |
-| `504` | Aggregate 30-second processing deadline exceeded. |
-
 ---
 
-## Configuration
-
-Runtime configuration lives in [`wrangler.jsonc`](./wrangler.jsonc):
-
-| Setting | Purpose |
-| --- | --- |
-| `FULL_RSS_SELF_HOSTS` (`vars`) | Comma/whitespace-separated `host`, `host:port`, or `http(s)` origins identifying **this deployment** (for example: `fullrss.dev,full-rss.kinlan-test.workers.dev`). **Always set this in production.** Malformed entries (credentials, paths, queries, fragments, or non-`http(s)` schemes) fail loudly before handling traffic. |
-| `ARTICLE_CACHE` (`kv_namespaces`) | Cloudflare Workers KV namespace binding used for gzipped article Markdown caching (60-second TTL). |
-| `routes` | Custom domain route (`fullrss.dev`, `custom_domain: true`). Attaching a custom domain also activates `caches.default` edge caching for expanded feeds. |
-| `alias.turndown` | Aliases `turndown` to `./lib/turndown-worker.ts` so HTML-to-Markdown parsing uses `@mixmark-io/domino` cleanly inside `workerd`. |
-
----
-
-## Local Development
+## Local Development & Testing
 
 Prerequisites: Node.js 22+ and a Cloudflare account (for deployment).
 
@@ -88,60 +96,38 @@ npm run cf-typegen   # regenerate worker-configuration.d.ts from wrangler.jsonc
 npm run dev          # start local Wrangler dev server (http://localhost:8787)
 ```
 
-Test locally:
+Run the offline test suites and static invariants:
 
 ```sh
-curl "http://localhost:8787/?url=https%3A%2F%2Fpaul.kinlan.me%2Findex.xml"
+npm test                          # all unit, integration, and workerd Vitest suites
+npm run typecheck                 # TypeScript strict check
+bash tools/single-egress.sh       # enforce single-egress invariant
+bash tools/full-gate.sh           # full landing gate (typecheck + single-egress + all Vitest)
 ```
 
 ---
 
-## Testing & Verification
-
-All unit, integration, and Cloudflare Workers (`workerd`) suites run offline under **Vitest** (`vitest.config.ts` defines the Node `unit` project and the `@cloudflare/vitest-pool-workers` `worker` project):
-
-```sh
-npm test                        # run all unit, integration, and workerd suites
-npm run test:unit               # run unit & integration suites only (Node)
-npm run test:worker             # run Cloudflare Workers suites only (workerd/Miniflare)
-npm run typecheck               # TypeScript check across all source and test files
-```
-
-Static invariants and repository gates:
-
-```sh
-bash tools/single-egress.sh       # enforce the single-egress invariant across all source files
-bash tools/single-egress.test.sh  # self-test the single-egress detector
-bash tools/fast-gate.sh           # run affected suites for changed files (fails loudly on unmapped files)
-bash tools/full-gate.sh           # full landing gate: typecheck + single-egress + all Vitest suites
-```
-
-### Architecture
+## Architecture
 
 | File | Responsibility |
 | --- | --- |
-| `worker.ts` | Cloudflare Workers entrypoint; wires `ARTICLE_CACHE` KV, `caches.default`, `FULL_RSS_SELF_HOSTS`, per-request maps, and `ctx.waitUntil`. |
-| `server.ts` | HTTP routing, status codes, feed Cache API orchestration, request deadline, and hardened response headers. |
-| `egress.ts` | Single outbound network boundary: URL/IP validation, Cloudflare DoH DNS checks, manual redirect loop, timeouts, and byte caps. |
-| `log-sanitize.ts` | Linear-time log sanitizer: strips control characters/line separators, masks URL userinfo, redacts queries/fragments, and bounds length. |
-| `feed.ts` | Feed processing (`processFeed`) and RSS 2.0 serialization (`exportFeed`), HTML sanitization, link/GUID filtering, XML 1.0 stripping, and item/byte caps. |
-| `content.ts` | Article fetch, HTML -> Markdown -> sanitized HTML pipeline, gzip compression, bounded decompression, single-flight coalescing, and KV caching. |
-| `templates/index.ts` | Zero-dependency streaming HTML landing/error page with WebMCP form attributes. |
+| `worker.ts` | Cloudflare Workers entrypoint wiring `ARTICLE_CACHE`, `RATE_LIMITER`, `caches.default`, `FULL_RSS_SELF_HOSTS`, and `ctx.waitUntil`. |
+| `server.ts` | HTTP routing, rate limiting, conditional HTTP (`ETag`/`304`/`HEAD`), Cache API, request deadline, and hardened response headers. |
+| `egress.ts` | Single outbound network boundary (`parseFetchableUrl`, `guardedFetchWithUrl`, `guardedFetch`, DoH DNS checks, capped streams). |
+| `content.ts` | Article extraction (`@mozilla/readability` + `linkedom/worker` + `cheerio` + `turndown`), shared HTML sanitizer, single-flight coalescing, and 6-hour KV cache. |
+| `feed.ts` | Bounded concurrent feed expansion, smart full-content skip, per-item diagnostics, and RSS 2.0 / Atom 1.0 / JSON Feed 1.1 / Markdown exporters. |
+| `discover.ts` | Website HTML → RSS/Atom/JSON Feed autodiscovery via `egress.ts`. |
+| `opml.ts` | Pure XML OPML 1.0/2.0 parser and bulk rewriter (2 MiB cap, zero network I/O). |
+| `mcp.ts` | Streamable HTTP MCP JSON-RPC 2.0 endpoint (`/mcp`). |
+| `templates/*.ts` | Editorial HTML templates (`layout.ts`, `index.ts`, `preview.ts`, `article.ts`, `opml.ts`) and zero-network `/app.js` (`client.ts`). |
+| `log-sanitize.ts` | Linear-time log sanitizer redacting credentials, queries, fragments, and control characters. |
 | `lib/turndown-worker.ts` | Workers adapter pairing `turndown` with `@mixmark-io/domino`. |
 
 ---
 
 ## Deployment
 
-To deploy your own instance on Cloudflare Workers:
-
-1. Create a Workers KV namespace:
-   ```sh
-   npx wrangler kv namespace create full-rss-cache
-   ```
-2. Update `wrangler.jsonc` with your KV namespace `id`, your custom domain `routes` (optional), and your deployed hostnames in `vars.FULL_RSS_SELF_HOSTS`.
-3. Regenerate Worker types and deploy:
-   ```sh
-   npm run cf-typegen
-   npm run deploy
-   ```
+```sh
+npm run cf-typegen
+npm run deploy
+```

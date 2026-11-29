@@ -38,7 +38,11 @@ export default defineConfig({
             optimizer: {
               ssr: {
                 enabled: true,
-                include: ["sanitize-html", "@mixmark-io/domino"],
+                include: [
+                  "sanitize-html",
+                  "@mixmark-io/domino",
+                  "@mozilla/readability",
+                ],
               },
             },
           },

@@ -16,7 +16,9 @@
     "@feed/feed": "npm:@jsr/feed__feed@1.3.0",
     "@mikaelporttila/rss": "npm:@jsr/mikaelporttila__rss@1.1.3",
     "@mixmark-io/domino": "2.2.0",
+    "@mozilla/readability": "^0.6.0",
     "cheerio": "1.2.0",
+    "linkedom": "^0.18.11",
     "marked": "15.0.12",
     "sanitize-html": "2.18.1",
     "turndown": "7.2.4"

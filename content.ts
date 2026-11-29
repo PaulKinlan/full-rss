@@ -1,30 +1,33 @@
 /*
-  content.ts - one article: fetch it, convert it to markdown, cache the compressed markdown in
-  Cloudflare Workers KV.
+  content.ts - one article: fetch it, extract clean main content with Mozilla Readability (falling back to
+  semantic containers), convert it to Markdown, cache the gzipped Markdown in Cloudflare Workers KV, and
+  sanitize rendered HTML at the read boundary.
 
   Nothing here knows about feeds or HTTP; the caller hands it a URL. Kept separate from feed.ts and
   server.ts so a change to the cache or the transform cannot collide with a change to the RSS output or the
   routing (full-rss-11b, the ADR full-rss-7d0).
 
-  We never cache the source HTML: we cache the markdown we derived from it, gzipped.
+  We never cache the source HTML: we cache the Markdown we derived from it, gzipped.
 */
 
 import crypto from "node:crypto";
+import { Readability } from "@mozilla/readability";
 import { load } from "cheerio";
-import TurndownService from "turndown";
+import { parseHTML } from "linkedom/worker";
 import { marked } from "marked";
 import sanitizeHtml from "sanitize-html";
+import TurndownService from "turndown";
 import {
   type FetchUrlOptions,
-  guardedFetch,
+  guardedFetchWithUrl,
   parseFetchableUrl,
   readCappedStream,
   readCappedText,
 } from "./egress.ts";
 import { sanitizeForLog } from "./log-sanitize.ts";
 
-/** Article cache TTL in seconds (60s — matches Cloudflare KV's minimum expirationTtl). */
-export const ARTICLE_CACHE_TTL_SECONDS = 60;
+/** Article KV cache TTL in seconds (6 hours — published articles rarely change minute-to-minute). */
+export const ARTICLE_CACHE_TTL_SECONDS = 6 * 60 * 60;
 
 /** Platform-neutral binary article cache (backed by Cloudflare Workers KV). */
 export type ArticleCache = {
@@ -36,7 +39,25 @@ export type ArticleCache = {
   ): Promise<void>;
 };
 
-export type FetchContentOptions = FetchUrlOptions & {
+export type ExtractMode = "article" | "full";
+
+export type SanitizePolicyOptions = {
+  /** Preserve sanitized http(s) <img> elements (default: true). */
+  images?: boolean;
+  /** Preserve sanitized http(s)/mailto <a href> links (default: true). */
+  links?: boolean;
+};
+
+export type ExtractOptions = SanitizePolicyOptions & {
+  /** Main-content extraction via Readability ("article", default) or full cleaned body ("full"). */
+  mode?: ExtractMode;
+  /** Post-redirect article URL used to resolve relative image/link URLs safely. */
+  baseUrl?: string;
+  /** Optional feed item title so a redundant leading H1 matching the item title can be omitted. */
+  itemTitle?: string;
+};
+
+export type FetchContentOptions = FetchUrlOptions & ExtractOptions & {
   /**
    * Optional request-scoped single-flight map. Cloudflare Workers passes a fresh Map per HTTP request so
    * duplicate article links within one feed coalesce without sharing I/O promises across Worker requests.
@@ -44,6 +65,21 @@ export type FetchContentOptions = FetchUrlOptions & {
   inFlight?: Map<string, Promise<string>>;
   /** Emit structured JSON logs (used in Cloudflare Workers Observability). */
   structuredLogs?: boolean;
+};
+
+export type ArticleResult = {
+  /** Sanitized HTML ready for RSS/Atom/JSON Feed or browser preview. */
+  html: string;
+  /** Clean Markdown representation of the article. */
+  markdown: string;
+  /** Extracted article title (if present). */
+  title: string;
+  /** Approximate word count of the extracted article. */
+  wordCount: number;
+  /** Whether this read was served from the KV article cache or fetched fresh. */
+  cacheStatus: "HIT" | "MISS";
+  /** Final URL after any redirects (or the requested URL on a cache hit). */
+  finalUrl: string;
 };
 
 // The most article we will read, decompressed. An upstream that hands us a giant "article" is refused
@@ -76,94 +112,519 @@ const logError = (
   }
 };
 
-export const convertToMarkdown = (html: string): string => {
-  const turndown = new TurndownService();
+const HTTP_SCHEMES: ReadonlySet<string> = new Set(["http:", "https:"]);
+const LINK_SCHEMES: ReadonlySet<string> = new Set(["http:", "https:", "mailto:"]);
+
+/** Resolve a possibly relative URL against `baseUrl` and require an allowlisted scheme. */
+export const resolveSafeUrl = (
+  raw: string | undefined | null,
+  baseUrl?: string,
+  allowedSchemes: ReadonlySet<string> = HTTP_SCHEMES,
+): string | null => {
+  const trimmed = (raw ?? "").trim();
+  if (trimmed === "" || trimmed.startsWith("#")) return null;
+  try {
+    const parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+    if (!allowedSchemes.has(parsed.protocol.toLowerCase())) return null;
+    // Never carry credentials into rendered links or images.
+    if (parsed.username !== "" || parsed.password !== "") return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+};
+
+/** Extract the first candidate URL from a responsive `srcset` attribute. */
+const firstSrcsetUrl = (srcset: string | undefined): string | null => {
+  if (!srcset) return null;
+  const first = srcset.split(",")[0]?.trim();
+  if (!first) return null;
+  return first.split(/\s+/)[0] ?? null;
+};
+
+/** Normalize headings/titles for duplicate comparison (ignores punctuation, case, and whitespace). */
+const normalizeTitle = (value: string): string =>
+  value
+    .toLowerCase()
+    .replace(/[^a-z0-9\u00c0-\u024f]+/g, " ")
+    .trim();
+
+/** True when a document `<title>` is effectively the same as (or starts with) the feed item's title. */
+const titlesMatch = (docTitle: string, itemTitle?: string): boolean => {
+  if (!docTitle || !itemTitle) return false;
+  const normDoc = normalizeTitle(docTitle);
+  const normItem = normalizeTitle(itemTitle);
+  if (!normDoc || !normItem) return false;
+  if (normDoc === normItem) return true;
+  // Common "<Post Title> — <Site Name>" or "<Post Title> | <Site>" pattern.
+  if (normDoc.startsWith(`${normItem} `) && normItem.length >= 6) return true;
+  return false;
+};
+
+/** Approximate word count from plain text or Markdown. */
+export const countWords = (text: string): number => {
+  const stripped = text
+    .replace(/<[^>]+>/g, " ")
+    .replace(/```[\s\S]*?```/g, " code ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/[#*_>`~|-]+/g, " ")
+    .trim();
+  if (!stripped) return 0;
+  return stripped.split(/\s+/).filter(Boolean).length;
+};
+
+const BASE_ALLOWED_TAGS: readonly string[] = [
+  ...new Set([
+    ...sanitizeHtml.defaults.allowedTags,
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "figure",
+    "figcaption",
+    "del",
+    "s",
+    "ins",
+    "sup",
+    "sub",
+    "hr",
+    "pre",
+    "code",
+    "table",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "th",
+    "td",
+    "blockquote",
+  ]),
+];
+
+/**
+ * Shared sanitize-html policy used by BOTH `content.ts` (expanded articles) and `feed.ts` (fallback/summary
+ * markup and channel blurbs) so every byte reaching a reader passes the same strict allowlist.
+ */
+export const getSanitizeOptions = (
+  options?: SanitizePolicyOptions,
+): sanitizeHtml.IOptions => {
+  const allowImages = options?.images !== false;
+  const allowLinks = options?.links !== false;
+
+  const allowedTags = allowImages
+    ? [...BASE_ALLOWED_TAGS, "img"]
+    : BASE_ALLOWED_TAGS.filter((t) => t !== "img");
+
+  const allowedAttributes: Record<string, sanitizeHtml.AllowedAttribute[]> = {
+    a: allowLinks ? ["href", "title"] : [],
+    code: ["class"],
+    th: ["colspan", "rowspan"],
+    td: ["colspan", "rowspan"],
+    ol: ["start"],
+  };
+  if (allowImages) {
+    allowedAttributes.img = ["src", "alt", "title", "width", "height"];
+  }
+
+  return {
+    allowedTags,
+    allowedAttributes,
+    allowedClasses: {
+      code: [/^language-[a-z0-9_+-]+$/i],
+    },
+    allowedSchemes: ["http", "https", "mailto"],
+    allowedSchemesByTag: {
+      a: ["http", "https", "mailto"],
+      img: ["http", "https"],
+    },
+    allowProtocolRelative: false,
+    disallowedTagsMode: "discard",
+    transformTags: {
+      img: (tagName, attribs) => {
+        const safeSrc = resolveSafeUrl(attribs.src, undefined, HTTP_SCHEMES);
+        if (!safeSrc) {
+          return { tagName, attribs: {} };
+        }
+        return { tagName, attribs: { ...attribs, src: safeSrc } };
+      },
+      a: (tagName, attribs) => {
+        if (!allowLinks) return { tagName, attribs: {} };
+        const safeHref = resolveSafeUrl(attribs.href, undefined, LINK_SCHEMES);
+        if (!safeHref) {
+          const { href: _drop, ...rest } = attribs;
+          return { tagName, attribs: rest };
+        }
+        return { tagName, attribs: { ...attribs, href: safeHref } };
+      },
+    },
+    exclusiveFilter: (frame) => {
+      // Never emit broken/scheme-less <img> elements (e.g. stripped javascript:/data:/relative src).
+      if (frame.tag === "img" && !frame.attribs.src) return true;
+      return false;
+    },
+  };
+};
+
+/** Sanitize HTML markup under the shared reader-safe allowlist. */
+export const sanitizeArticleHtml = (
+  html: string | undefined,
+  options?: SanitizePolicyOptions,
+): string => sanitizeHtml(html ?? "", getSanitizeOptions(options));
+
+const extractCodeLanguage = (
+  node: {
+    getAttribute(name: string): string | null;
+    firstElementChild?: { getAttribute(name: string): string | null } | null;
+  },
+): string => {
+  const candidates = [
+    node.getAttribute("class") ?? "",
+    node.firstElementChild?.getAttribute("class") ?? "",
+  ];
+  for (const cls of candidates) {
+    const match = cls.match(/(?:^|\s)(?:language|lang)-([a-z0-9_+-]+)/i);
+    if (match) return match[1].toLowerCase();
+  }
+  return "";
+};
+
+const isTrackingPixel = (
+  widthAttr: string | undefined,
+  heightAttr: string | undefined,
+): boolean => {
+  const w = widthAttr ? Number.parseInt(widthAttr, 10) : NaN;
+  const h = heightAttr ? Number.parseInt(heightAttr, 10) : NaN;
+  if (w === 0 || h === 0) return true;
+  if (w === 1 && h === 1) return true;
+  return false;
+};
+
+/** Extract the title from a leading `# Heading` line of Markdown, if present. */
+export const extractMarkdownTitle = (markdown: string): string => {
+  const match = markdown.match(/^\s*#\s+([^\n]+)/);
+  return match ? match[1].trim() : "";
+};
+
+/** Strip a leading `# Heading` if it duplicates the feed item's title. */
+const deduplicateLeadingHeading = (
+  markdown: string,
+  itemTitle?: string,
+): string => {
+  if (!itemTitle) return markdown;
+  const match = markdown.match(/^\s*#\s+([^\n]+)\n+/);
+  if (!match) return markdown;
+  if (titlesMatch(match[1].trim(), itemTitle)) {
+    return markdown.slice(match[0].length).trimStart();
+  }
+  return markdown;
+};
+
+export const convertToMarkdown = (
+  html: string,
+  options?: ExtractOptions,
+): string => {
+  const allowImages = options?.images !== false;
+  const allowLinks = options?.links !== false;
+  const mode: ExtractMode = options?.mode ?? "article";
+  const baseUrl = options?.baseUrl;
+
   const $ = load(html);
+  const htmlTitle = (
+    $('meta[property="og:title"]').attr("content") ||
+    $("title").first().text() ||
+    ""
+  ).trim();
 
-  const title = $("title").first().text();
-  const bodyText = $("body").first().html();
+  // Strip unambiguous non-content / unsafe chrome before Readability or full-body extraction.
+  $(
+    "script, style, noscript, template, iframe, object, embed, input, button, select, textarea, nav, header, footer, [role='banner'], [role='navigation']",
+  ).remove();
 
-  turndown.addRule("no-style", {
+  // Promote lazy-loaded images, drop tracking pixels, and resolve relative image/link URLs.
+  $("img").each((_idx, el) => {
+    const img = $(el);
+    if (!allowImages || isTrackingPixel(img.attr("width"), img.attr("height"))) {
+      img.remove();
+      return;
+    }
+    const rawSrc = img.attr("src") ?? "";
+    const candidate =
+      rawSrc && !rawSrc.trim().toLowerCase().startsWith("data:")
+        ? rawSrc
+        : img.attr("data-src") ||
+          img.attr("data-original") ||
+          img.attr("data-lazy-src") ||
+          img.attr("data-actualsrc") ||
+          firstSrcsetUrl(img.attr("data-srcset")) ||
+          firstSrcsetUrl(img.attr("srcset")) ||
+          rawSrc;
+    const resolved = resolveSafeUrl(candidate, baseUrl, HTTP_SCHEMES);
+    if (resolved == null) {
+      img.remove();
+      return;
+    }
+    img.attr("src", resolved);
+  });
+
+  $("a").each((_idx, el) => {
+    const anchor = $(el);
+    if (!allowLinks) {
+      anchor.removeAttr("href");
+      return;
+    }
+    const rawHref = anchor.attr("href");
+    const resolved = resolveSafeUrl(rawHref, baseUrl, LINK_SCHEMES);
+    if (resolved == null) {
+      anchor.removeAttr("href");
+    } else {
+      anchor.attr("href", resolved);
+    }
+  });
+
+  // Extract main article content with Readability in "article" mode, with clean semantic fallbacks.
+  let extractedHtml = "";
+  let extractedTitle = htmlTitle;
+
+  if (mode === "article") {
+    try {
+      const cleanedDocHtml = $.html();
+      const { document } = parseHTML(cleanedDocHtml);
+      const parsed = new Readability(document, {
+        keepClasses: true,
+        charThreshold: 120,
+      }).parse();
+      if (parsed?.content && (parsed.textContent ?? "").trim().length > 0) {
+        extractedHtml = parsed.content;
+        if (parsed.title && parsed.title.trim() !== "") {
+          extractedTitle = parsed.title.trim();
+        }
+      }
+    } catch {
+      // Fall through cleanly to semantic selector extraction if Readability rejects malformed DOM.
+    }
+  }
+
+  if (!extractedHtml) {
+    extractedHtml =
+      (mode === "article"
+        ? $("article").first().html() ||
+          $("main").first().html() ||
+          $('[role="main"]').first().html()
+        : null) ||
+      $("body").first().html() ||
+      "";
+  }
+
+  const turndown = new TurndownService({
+    headingStyle: "atx",
+    codeBlockStyle: "fenced",
+    bulletListMarker: "-",
+    emDelimiter: "_",
+  });
+
+  turndown.addRule("drop-chrome", {
     filter: [
       "style",
       "script",
-      "footer",
+      "noscript",
       "iframe",
+      "object",
+      "embed",
       "head",
-      "img",
       "input",
-      "footer",
       "nav",
       "header",
+      "footer",
+      "svg",
     ],
-    // These three rules are typed for what they receive: the two "drop this" rules ignore the node's
-    // content entirely, and only the role filter needs the node. `node` is an Element here (a
-    // role attribute lives on elements) and the link rule keeps the text, so its content is a string.
     replacement: () => "",
   });
 
-  turndown.addRule("no-header", {
-    // `node` is what the DOM implementation hands the rule, and this type-check has no DOM lib (turndown
-    // ships no types either), so the one method the rule uses is typed directly instead of `any`.
+  turndown.addRule("drop-landmarks", {
     filter: (node: { getAttribute(name: string): string | null }) => {
       const role = node.getAttribute("role");
-
-      return role == "banner" || role == "navigation";
+      return role === "banner" || role === "navigation";
     },
     replacement: () => "",
   });
 
-  turndown.addRule("no-link", {
-    filter: ["a"],
-    replacement: (content: string) => content,
+  turndown.addRule("fenced-code-with-lang", {
+    filter: (node: {
+      nodeName: string;
+      firstElementChild?: { nodeName: string } | null;
+    }) =>
+      node.nodeName === "PRE" &&
+      node.firstElementChild?.nodeName === "CODE",
+    replacement: (
+      _content: string,
+      node: {
+        getAttribute(name: string): string | null;
+        firstElementChild?: {
+          getAttribute(name: string): string | null;
+          textContent?: string | null;
+        } | null;
+        textContent?: string | null;
+      },
+    ) => {
+      const lang = extractCodeLanguage(node);
+      const rawCode = (node.firstElementChild?.textContent ?? node.textContent ?? "")
+        .replace(/^\n+|\n+$/g, "");
+      const fence = rawCode.includes("```") ? "~~~~" : "```";
+      return `\n\n${fence}${lang}\n${rawCode}\n${fence}\n\n`;
+    },
   });
 
-  const markdown = turndown.turndown(bodyText ?? "");
-  return `# ${title}\n\n${markdown}`;
+  if (!allowImages) {
+    turndown.addRule("drop-images", {
+      filter: ["img"],
+      replacement: () => "",
+    });
+  } else {
+    turndown.addRule("safe-images", {
+      filter: ["img"],
+      replacement: (
+        _content: string,
+        node: { getAttribute(name: string): string | null },
+      ) => {
+        const src = resolveSafeUrl(
+          node.getAttribute("src"),
+          baseUrl,
+          HTTP_SCHEMES,
+        );
+        if (!src) return "";
+        const alt = (node.getAttribute("alt") ?? "")
+          .replace(/[\r\n]+/g, " ")
+          .replace(/[[\]]/g, "")
+          .trim();
+        const safeSrc = src.replace(/\)/g, "%29").replace(/\s+/g, "%20");
+        return `![${alt}](${safeSrc})`;
+      },
+    });
+  }
+
+  if (!allowLinks) {
+    turndown.addRule("unwrap-links", {
+      filter: ["a"],
+      replacement: (content: string) => content,
+    });
+  } else {
+    turndown.addRule("safe-links", {
+      filter: ["a"],
+      replacement: (
+        content: string,
+        node: { getAttribute(name: string): string | null },
+      ) => {
+        const text = content.trim();
+        if (!text) return "";
+        const href = resolveSafeUrl(
+          node.getAttribute("href"),
+          baseUrl,
+          LINK_SCHEMES,
+        );
+        if (!href) return text;
+        const safeHref = href.replace(/\)/g, "%29").replace(/\s+/g, "%20");
+        return `[${text}](${safeHref})`;
+      },
+    });
+  }
+
+  turndown.addRule("figcaption", {
+    filter: ["figcaption"],
+    replacement: (content: string) => {
+      const text = content.trim();
+      return text ? `\n\n_${text}_\n\n` : "";
+    },
+  });
+
+  // Simple GFM table preservation so structured data survives Markdown round-tripping.
+  turndown.addRule("gfm-table-cell", {
+    filter: ["th", "td"],
+    replacement: (content: string) =>
+      ` ${content.trim().replace(/\n+/g, " ").replace(/\|/g, "\\|")} |`,
+  });
+  turndown.addRule("gfm-table-row", {
+    filter: ["tr"],
+    replacement: (
+      content: string,
+      node: {
+        parentNode?: { nodeName?: string } | null;
+        previousElementSibling?: unknown;
+        childNodes?: ArrayLike<{ nodeName?: string }>;
+      },
+    ) => {
+      const row = `|${content}\n`;
+      const isHeaderRow =
+        node.parentNode?.nodeName === "THEAD" ||
+        (node.previousElementSibling == null &&
+          Array.from(node.childNodes ?? []).some((c) => c.nodeName === "TH"));
+      if (!isHeaderRow) return row;
+      const cellCount = Array.from(node.childNodes ?? []).filter(
+        (c) => c.nodeName === "TH" || c.nodeName === "TD",
+      ).length;
+      if (cellCount === 0) return row;
+      return `${row}|${" --- |".repeat(cellCount)}\n`;
+    },
+  });
+  turndown.addRule("gfm-table", {
+    filter: ["table", "thead", "tbody", "tfoot"],
+    replacement: (content: string, node: { nodeName: string }) =>
+      node.nodeName === "TABLE" ? `\n\n${content.trim()}\n\n` : content,
+  });
+
+  let markdown = turndown.turndown(extractedHtml).trim();
+  const hasLeadingH1 = /^#\s+/.test(markdown);
+
+  if (
+    extractedTitle &&
+    !hasLeadingH1 &&
+    !titlesMatch(extractedTitle, options?.itemTitle)
+  ) {
+    markdown = `# ${extractedTitle}\n\n${markdown}`;
+  } else if (hasLeadingH1 && options?.itemTitle) {
+    markdown = deduplicateLeadingHeading(markdown, options.itemTitle);
+  }
+
+  return markdown.trim();
 };
 
 /*
-  Decompress a cached article and render it, under the SAME budget the fetch was given (full-rss-sc4): the cache
-  holds gzip, and a cache entry is not trusted input - a few kilobytes of gzip can expand to gigabytes (a
+  Decompress a cached article under the SAME byte budget the fetch was given (full-rss-sc4): the cache holds
+  gzip, and a cache entry is not trusted input - a few kilobytes of gzip can expand to gigabytes (a
   decompression bomb), so an unbounded `.text()` here would undo the fetch-side cap. `Response` is just the
   adapter that turns the cached bytes into a byte stream; nothing here touches the network.
 */
-const renderArticle = async (
+const decompressMarkdown = async (
   content: Uint8Array<ArrayBuffer>,
-): Promise<string> => {
-  const newContent = await readCappedStream(
+): Promise<string> =>
+  await readCappedStream(
     new Response(content).body!.pipeThrough(new DecompressionStream("gzip")),
     MAX_ARTICLE_BYTES,
   );
 
-  return sanitizeHtml(await marked.parse(newContent));
+/** Render Markdown into sanitized HTML under the active content policy. */
+export const renderMarkdownToSafeHtml = async (
+  markdown: string,
+  options?: SanitizePolicyOptions & { itemTitle?: string },
+): Promise<string> => {
+  const effectiveMd = deduplicateLeadingHeading(markdown, options?.itemTitle);
+  const rendered = await marked.parse(effectiveMd, { gfm: true, breaks: false });
+  return sanitizeArticleHtml(rendered, options);
 };
 
 /*
   Concurrent expansions of the SAME article are one piece of work, not several. A feed that names one article
   twice, or two requests for the same cold feed arriving together, otherwise run the whole pipeline - the
-  capped read, the cheerio+turndown conversion, the gzip, the KV write - once per caller, with every copy
-  holding its own multi-megabyte buffers at the same instant (full-rss-ca7, the factory finding
-  tm-no-singleflight-article-conversion).
+  capped read, the extraction, the gzip, the KV write - once per caller, with every copy holding its own
+  multi-megabyte buffers at the same instant (full-rss-ca7, tm-no-singleflight-article-conversion).
 
-  The key is what makes the work identical, not merely the URL: the article hash AND the egress policy the
-  fetch runs under. `selfOrigins`/`selfAddresses` decide which redirect hops are allowed, and a deployment that
-  has not set FULL_RSS_SELF_HOSTS derives its origin from the request's Host header (full-rss-647), so two
-  callers with different policies must not share one fetch whose hops were checked against the other's.
-
-  Entries are removed when the shared run settles (in `finally`), so the map holds exactly the expansions that
-  are in flight: a failure is handed to the callers already waiting on it and is never remembered for the next
-  one, and a completed article is found in the cache instead.
+  The map stores the extracted Markdown string promise so callers wanting HTML vs Markdown (or with different
+  itemTitle deduplication) still coalesce into one upstream fetch and one KV write.
 */
 const inFlightArticles = new Map<string, Promise<string>>();
 
-/*
-  A stable identity for a policy object, so it can take part in the key below. The egress policy is partly made
-  of functions (`resolveDns`) and of per-caller objects (`store`), which have no useful spelling; a WeakMap gives
-  each INSTANCE a number instead, so the same injected resolver or cache shared by two callers means "same
-  policy" and two different ones do not. Weak, because a policy object is not something this module should keep
-  alive.
-*/
 const policyIdentities = new WeakMap<object, number>();
 let nextPolicyIdentity = 0;
 
@@ -178,25 +639,6 @@ const policyIdentity = (value: object | undefined): string => {
 };
 
 /*
-  The egress policy an article was fetched under, as one comparable string: the self-origin/self-address
-  configuration that decides which targets are this service, and the resolver instance that validates each
-  redirect hop.
-
-  It is part of BOTH identities this module keys on - the in-flight expansion (full-rss-515) and the cached
-  article (full-rss-54i) - for one reason: what is shared here is not just bytes, it is the RESULT of a fetch
-  whose redirect hops were validated against this policy. A caller with a stricter resolver must neither join a
-  laxer caller's expansion nor be served the article that expansion cached, or its policy is bypassed by
-  whichever request happened to arrive first.
-*/
-/*
-  A restart makes the resolver's identity mean something else: the ordinal above lives in one process, and the
-  cache it is part of does not (Workers KV persists), so the next process can hand the number 1 to a DIFFERENT
-  resolver and read an article whose hops that other resolver allowed (full-rss-dtc, found reviewing
-  full-rss-54i). A per-process nonce keeps custom-resolver entries readable only by the process that wrote them -
-  the only claim a per-process policy can honestly make - while the default resolver, which is the same thing in
-  every process, keeps its entries shareable across restarts (which is the only configuration a deployment runs).
-*/
-/*
   Lazily initialized so Cloudflare Workers never invokes random UUID generation at module global scope
   during startup. Only custom injected resolvers read this nonce; the default production resolver uses the
   constant key `"default"` so cached entries stay shareable across restarts and Workers isolates.
@@ -210,35 +652,82 @@ const resolverKey = (resolveDns: FetchUrlOptions["resolveDns"]): string =>
     : `custom:${getProcessNonce()}:${policyIdentity(resolveDns)}`;
 
 export const computePolicyKey = (options: FetchUrlOptions): string => {
-  // `null` is a real state - "this deployment has addresses we could not learn" (full-rss-pxq) - so it is
-  // spelled distinctly from "no addresses were supplied at all" rather than collapsed into an empty list.
-  // Sort & deduplicate both sets so DNS round-robin ordering across isolates produces identical cache keys.
   const origins = [...new Set(options.selfOrigins ?? [])].sort().join(",");
   const addresses = options.selfAddresses === null
     ? String.fromCharCode(0) + "unknown"
     : [...new Set(options.selfAddresses ?? [])].sort().join(",");
-  return `${origins}|${addresses}|` +
-    resolverKey(options.resolveDns);
+  return `${origins}|${addresses}|` + resolverKey(options.resolveDns);
 };
 
-/*
-  The in-flight key adds the cache to the policy: the shared run writes to the FIRST caller's store, so a caller
-  with a different cache must run its own expansion or its cache could never be filled.
-*/
+/** Cache variant key so `images=0`, `links=0`, and `mode=full` never collide in KV or single-flight. */
+export const computeExtractVariantKey = (options?: ExtractOptions): string => {
+  const mode: ExtractMode = options?.mode ?? "article";
+  const images = options?.images !== false ? "1" : "0";
+  const links = options?.links !== false ? "1" : "0";
+  return `m=${mode}&i=${images}&l=${links}`;
+};
+
 const singleFlightKey = (
   urlHash: string,
   options: FetchUrlOptions,
+  variantKey: string,
   store: ArticleCache | undefined,
-): string => `${urlHash}|${computePolicyKey(options)}|${policyIdentity(store)}`;
+): string =>
+  `${urlHash}|${computePolicyKey(options)}|${variantKey}|${
+    policyIdentity(store)
+  }`;
 
-export const fetchContent = async (
+/** Compute the fixed 132-byte ASCII KV key for an article + egress policy + extraction variant. */
+export const computeArticleCacheKey = (
+  url: string,
+  egressOptions: FetchUrlOptions,
+  extractOptions?: ExtractOptions,
+): string => {
+  const urlHash = sha256Hex(url);
+  const policyAndVariant = `${computePolicyKey(egressOptions)}|${
+    computeExtractVariantKey(extractOptions)
+  }`;
+  return `v2:${urlHash}:${sha256Hex(policyAndVariant)}`;
+};
+
+const compressText = async (text: string): Promise<Uint8Array<ArrayBuffer>> => {
+  const stringStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(text));
+      controller.close();
+    },
+  });
+  const compressedStream = stringStream.pipeThrough(
+    new CompressionStream("gzip"),
+  );
+  const chunks: Uint8Array[] = [];
+  let totalSize = 0;
+  const reader = compressedStream.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    totalSize += value.byteLength;
+  }
+  const concatenated = new Uint8Array(totalSize);
+  let offset = 0;
+  for (const chunk of chunks) {
+    concatenated.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return concatenated;
+};
+
+/**
+ * Fetch, extract, cache, and sanitize a single article, returning both sanitized HTML and clean Markdown
+ * along with cache hit/miss and word-count metadata.
+ */
+export const fetchArticle = async (
   url: string,
   signal?: AbortSignal,
   store?: ArticleCache,
   options?: FetchContentOptions,
-): Promise<string> => {
-  // The caller's egress policy travels with the request: `selfOrigins` (this service's own host, so an
-  // article link cannot point back at us - full-rss-qxz) and any resolver a suite injects.
+): Promise<ArticleResult> => {
   const egressOptions: FetchUrlOptions = {
     resolveDns: options?.resolveDns,
     selfOrigins: options?.selfOrigins,
@@ -247,40 +736,55 @@ export const fetchContent = async (
     signal: signal ?? options?.signal,
   };
 
-  // What we may fetch is egress.ts's decision, not ours: this both keeps the historical "Invalid URL"
-  // contract (the unit suite pins it) and refuses private/local targets before any network or cache work
-  // (full-rss-apm - the second-order SSRF lived in this fetch).
+  // Validate before any network or cache access (full-rss-apm / full-rss-qxz).
   const target = await parseFetchableUrl(url, egressOptions);
 
   if (store == null) {
     throw new Error("No article cache store configured");
   }
 
+  const extractOptions: ExtractOptions = {
+    mode: options?.mode ?? "article",
+    images: options?.images !== false,
+    links: options?.links !== false,
+  };
+  const variantKey = computeExtractVariantKey(extractOptions);
   const urlHash = sha256Hex(url);
   const flightMap = options?.inFlight ?? inFlightArticles;
+  const flightKey = singleFlightKey(urlHash, egressOptions, variantKey, store);
 
-  // Join an expansion that is already running for this article before touching the cache: the caller waits for
-  // the work instead of repeating it, and gets exactly the document the first caller gets.
-  const flightKey = singleFlightKey(urlHash, egressOptions, store);
+  const buildResult = async (
+    markdown: string,
+    cacheStatus: "HIT" | "MISS",
+    finalUrl: string,
+  ): Promise<ArticleResult> => {
+    const title = extractMarkdownTitle(markdown);
+    const html = await renderMarkdownToSafeHtml(markdown, {
+      images: extractOptions.images,
+      links: extractOptions.links,
+      itemTitle: options?.itemTitle,
+    });
+    return {
+      html,
+      markdown,
+      title,
+      wordCount: countWords(markdown),
+      cacheStatus,
+      finalUrl,
+    };
+  };
+
   const inFlight = flightMap.get(flightKey);
   if (inFlight != null) {
-    return await inFlight;
+    const markdown = await inFlight;
+    return await buildResult(markdown, "MISS", target.href);
   }
 
-  // The cached article is keyed by the policy as well as the URL: the bytes are the product of a fetch whose
-  // redirect hops were validated under THAT policy, so serving them to a caller with a stricter resolver would
-  // hand it content its own policy refuses (full-rss-54i). In a deployment the policy is constant (one
-  // configuration, the default resolver), so this costs nothing there; it is the per-caller resolver of a test
-  // or an embedder that gets its own entries.
-  const policy = computePolicyKey(egressOptions);
-  // Fixed 132-byte ASCII key for Cloudflare KV (512-byte key limit, always safe characters).
-  const kvKey = `v1:${urlHash}:${sha256Hex(policy)}`;
+  const kvKey = computeArticleCacheKey(url, egressOptions, extractOptions);
 
-  // Typed with an explicit ArrayBuffer: the value is fed back to `new Response(...)` below, and a
-  // Uint8Array over a (possibly shared) ArrayBufferLike is not a valid BodyInit.
-  let content: Uint8Array<ArrayBuffer> | null = null;
+  let cachedBytes: Uint8Array<ArrayBuffer> | null = null;
   try {
-    content = await store.getBytes(kvKey);
+    cachedBytes = await store.getBytes(kvKey);
   } catch (e) {
     logError(
       `Failed to read cached article: ${e}; ${url}`,
@@ -288,88 +792,48 @@ export const fetchContent = async (
     );
   }
 
-  if (content != null) {
-    return await renderArticle(content);
+  if (cachedBytes != null) {
+    const markdown = await decompressMarkdown(cachedBytes);
+    return await buildResult(markdown, "HIT", target.href);
   }
 
-  // Re-check with NO `await` between the lookup and the registration below: the cache read above is a
-  // suspension point, so callers that arrive together can all miss the map on the first check and then all
-  // start an expansion (measured: three concurrent requests for one cold feed fetched the second article
-  // three times). Reading the map and inserting into it in one uninterrupted block is what makes the
-  // registration atomic, and JS's single thread is the only lock this needs.
+  // Re-check synchronously after the async KV lookup so concurrent misses coalesce cleanly.
   const raced = flightMap.get(flightKey);
   if (raced != null) {
-    return await raced;
+    const markdown = await raced;
+    return await buildResult(markdown, "MISS", target.href);
   }
 
-  // The expansion runs under the FIRST caller's signal: an abandoned request bounds the work it started, and a
-  // caller that joins a run whose owner then aborts sees the same failure any expansion error produces - the
-  // item keeps the feed's own summary (feed.ts). The alternative, dropping the signal, would let an abandoned
-  // expansion keep fetching and converting with nobody waiting for it.
-  const expansion = (async (): Promise<string> => {
-    // Think about queing this later.
-    const response = await guardedFetch(target, egressOptions);
+  let resolvedFinalUrl = target.href;
 
-    // Only a 2xx is the article. A 4xx/5xx body is an error page, and converting it would put that page
-    // in the cache as the article's full content for the whole TTL - an error indistinguishable from
-    // real content to every later requester (full-rss-qxz). Failing here instead leaves the item with the
-    // feed's own summary, which is what processFeed already does for any expansion error.
+  const expansion = (async (): Promise<string> => {
+    const { response, finalUrl } = await guardedFetchWithUrl(
+      target,
+      egressOptions,
+    );
+    resolvedFinalUrl = finalUrl.href;
+
     if (response.ok === false) {
       await response.body?.cancel();
       throw new Error(`article fetch returned HTTP ${response.status}`);
     }
 
-    // We are not going to save the HTML, we are going to convert it to markdown. We will take the encoding, decoding hit.
-
-    const markDown = convertToMarkdown(
-      await readCappedText(response, MAX_ARTICLE_BYTES),
-    );
-
-    const stringStream = new ReadableStream({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(markDown));
-        controller.close();
-      },
+    const rawHtml = await readCappedText(response, MAX_ARTICLE_BYTES);
+    const markdown = convertToMarkdown(rawHtml, {
+      ...extractOptions,
+      baseUrl: finalUrl.href,
     });
 
-    // Cache the content in KV, and compress it
-
-    const compressedReadableStream = stringStream.pipeThrough(
-      new CompressionStream("gzip"),
+    const compressed = await compressText(markdown);
+    logInfo(
+      url,
+      { compressedBytes: compressed.byteLength },
+      options?.structuredLogs,
     );
-
-    const compressedContent: Uint8Array[] = [];
-    let totalSize = 0;
-    const reader = compressedReadableStream?.getReader();
-
-    if (reader == undefined) {
-      throw new Error("Failed to read compressed content");
-    }
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        // Do something with last chunk of data then exit reader
-        break;
-      }
-      // Otherwise do something here to process current chunk
-      compressedContent.push(value);
-      totalSize += value.byteLength;
-    }
-
-    logInfo(url, { compressedBytes: totalSize }, options?.structuredLogs);
-
-    const concatenated = new Uint8Array(totalSize);
-    let offset = 0;
-    //finally build the compressed array and return it
-    for (const array of compressedContent) {
-      concatenated.set(array, offset);
-      offset += array.byteLength;
-    }
 
     // Cache failures must not lose an otherwise successfully converted article or become unhandled rejections.
     try {
-      await store.putBytes(kvKey, concatenated, ARTICLE_CACHE_TTL_SECONDS);
+      await store.putBytes(kvKey, compressed, ARTICLE_CACHE_TTL_SECONDS);
     } catch (e) {
       logError(
         `Failed to cache article: ${e}; ${url}`,
@@ -377,16 +841,24 @@ export const fetchContent = async (
       );
     }
 
-    return await renderArticle(concatenated);
+    // Round-trip through capped decompression to keep the exact same trust boundary as cache reads.
+    return await decompressMarkdown(compressed);
   })();
 
-  // Register before awaiting, so a caller arriving in the same turn joins this run rather than starting one.
   flightMap.set(flightKey, expansion);
   try {
-    return await expansion;
+    const markdown = await expansion;
+    return await buildResult(markdown, "MISS", resolvedFinalUrl);
   } finally {
-    // Only the run that registered an entry removes it, and only once it has settled: what stays in the map is
-    // exactly what is in flight.
     flightMap.delete(flightKey);
   }
 };
+
+/** Fetch, extract, cache, and return sanitized HTML for a single article URL. */
+export const fetchContent = async (
+  url: string,
+  signal?: AbortSignal,
+  store?: ArticleCache,
+  options?: FetchContentOptions,
+): Promise<string> =>
+  (await fetchArticle(url, signal, store, options)).html;
