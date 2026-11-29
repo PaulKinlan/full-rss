@@ -11,7 +11,7 @@
 # itself with `FAST_GATE_RUNNER` stubbed, and asserts on what the gate PRINTED and on its EXIT CODE — both,
 # because the printed markers are what `~/fleet/remote/check-coverage.py` parses into the cached verdict.
 #
-# The stub repo carries `main.ts` and `templates/index.ts` because this repo's suite-map.tsv names them; the
+# The stub repo carries `worker.ts` and `templates/index.ts` because this repo's suite-map.tsv names them; the
 # other fixtures (src/greet.ts, an integration suite) keep the cases that rewrite or hide the map meaningful.
 set -uo pipefail
 HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -63,12 +63,12 @@ echo "STUB-GATE-SUITE ran"
 exit 0
 STUBGATE
 chmod +x "$ROOT/repo/tools/fast-gate.test.sh"
-MAIN_SUITES=$(row_suites main.ts)
+MAIN_SUITES=$(row_suites worker.ts)
 MAIN_FIRST=$(printf '%s\n' "$MAIN_SUITES" | head -1)
 TEMPL_SUITES=$(row_suites templates/index.ts)
 TEMPL_FIRST=$(printf '%s\n' "$TEMPL_SUITES" | head -1)
 [ -n "$MAIN_FIRST" ] && [ -n "$TEMPL_FIRST" ] || {
-  echo "fast-gate tests: the map no longer names main.ts and templates/index.ts; this suite needs both" >&2
+  echo "fast-gate tests: the map no longer names worker.ts and templates/index.ts; this suite needs both" >&2
   exit 1
 }
 # Stub runner: records every suite it was asked to run, exits 0 (or 1 when STUB_FAIL=1).
@@ -89,10 +89,10 @@ echo "fast-gate: selection and fail-loud behaviour"
 # 1. a mapped source file selects EVERY suite the map names for it, and runs them. Both the selection and
 #    the expectations are read from the map, so this case survives a map edit (see row_suites above).
 rm -f "$RUN_LOG"
-out=$(run --changed main.ts)
-rc=$(run_rc --changed main.ts)
+out=$(run --changed worker.ts)
+rc=$(run_rc --changed worker.ts)
 while IFS= read -r s; do
-  has "$out" "fast-gate: running: $s" "1a main.ts selects $s"
+  has "$out" "fast-gate: running: $s" "1a worker.ts selects $s"
   has "$out" "fast-gate: passed: $s" "1b $s is reported with the positive marker"
 done <<< "$MAIN_SUITES"
 [ "$rc" = 0 ] && ok "1c exit 0 when every selected suite passes" || bad "1c expected exit 0" "got $rc"
@@ -103,7 +103,7 @@ has "$out" "fast-gate: running: $TEMPL_FIRST" "1d templates/index.ts selects $TE
 if [ "$TEMPL_FIRST" = "$MAIN_FIRST" ]; then
   bad "1e ... and not an unrelated module's suite" "the map names the same suite for both modules"
 else
-  hasnt "$out" "fast-gate: running: $MAIN_FIRST" "1e ... and not main.ts's suite"
+  hasnt "$out" "fast-gate: running: $MAIN_FIRST" "1e ... and not worker.ts's suite"
 fi
 
 # 2. the fail-loud case: a changed CODE file that maps to nothing. This is the whole point of the gate.
@@ -129,14 +129,14 @@ has "$out" "fast-gate: unmapped: NOTES.txt" "4d an unlisted file is still unmapp
 
 # 5. --list prints the selection and runs nothing.
 rm -f "$RUN_LOG"
-out=$(run --list --changed main.ts)
+out=$(run --list --changed worker.ts)
 has "$out" "$MAIN_FIRST" "5a --list prints the selected suite"
 [ ! -s "$RUN_LOG" ] && ok "5b --list runs no suite" || bad "5b --list ran something" "$(cat "$RUN_LOG")"
 
 # 6. a failing suite fails the gate and is not counted as executed.
 STUB_FAIL=1
-out=$(run --changed main.ts)
-rc=$(run_rc --changed main.ts)
+out=$(run --changed worker.ts)
+rc=$(run_rc --changed worker.ts)
 has "$out" "fast-gate: failed: $MAIN_FIRST" "6a a failing suite is reported as failed"
 hasnt "$out" "fast-gate: passed: $MAIN_FIRST" "6b a failing suite is not also reported as passed"
 [ "$rc" != 0 ] && ok "6c a failing suite exits non-zero" || bad "6c expected non-zero exit" "got $rc"
@@ -192,8 +192,8 @@ echo
 git -C "$ROOT/repo" init -q -b main
 git -C "$ROOT/repo" -c user.email=t@example.com -c user.name=t add -A
 git -C "$ROOT/repo" -c user.email=t@example.com -c user.name=t commit -qm base
-echo "// staged edit" >> "$ROOT/repo/main.ts"
-git -C "$ROOT/repo" add main.ts
+echo "// staged edit" >> "$ROOT/repo/worker.ts"
+git -C "$ROOT/repo" add worker.ts
 out=$( cd "$ROOT/repo" && FAST_GATE_RUNNER="$FAST_GATE_RUNNER" RUN_LOG="$RUN_LOG" STUB_FAIL=0 bash "$GATE" 2>&1 )
 rc=$( cd "$ROOT/repo" && FAST_GATE_RUNNER="$FAST_GATE_RUNNER" RUN_LOG="$RUN_LOG" STUB_FAIL=0 bash "$GATE" >/dev/null 2>&1; echo $? )
 has "$out" "fast-gate: running: $MAIN_FIRST" "10a a staged change still selects its suites"
@@ -202,8 +202,8 @@ hasnt "$out" "fast-gate: no suites affected" "10b a staged change is not reporte
 
 echo
 # --- 11. a suite that is a SHELL SCRIPT is executed, with bash (full-rss-q9q) ----------------------------
-# The gate handed every selected suite to FAST_GATE_RUNNER, which is `deno test`: deno is given a shell
-# script, runs nothing, exits 0, and the gate printed "passed: tools/fast-gate.test.sh" for a suite it never
+# The gate used to hand every selected suite to FAST_GATE_RUNNER: a JS/TS test runner given a shell script
+# runs nothing, exits 0, and the gate printed "passed: tools/fast-gate.test.sh" for a suite it never
 # executed. The suite this file belongs to was that suite. A stub .sh suite is added to the fixture's map.
 printf 'src/shellsuite.sh\ttests/unit/shellsuite.test.sh\n' >> "$ROOT/repo/tools/suite-map.tsv"
 : > "$ROOT/repo/src/shellsuite.sh"
@@ -230,8 +230,8 @@ has "$out" "SHELL-SUITE-MARKER" "11f ... and its log is shown"
 
 echo
 # --- 12. a suite that ran NO TESTS is a failure, not a pass (the general form of the bug in 11) ----------
-# `deno test` exits 0 for a file with no test cases, so a suite could be added, mapped, executed, and prove
-# nothing while the gate called it green. The guard reads the runner's own all-zero summary.
+# A test runner that exits 0 for a file with no test cases lets a suite be added, mapped, executed, and prove
+# nothing while the gate calls it green. The guard catches empty/all-zero runner summaries.
 cat > "$ROOT/runner_zero" <<'STUB'
 #!/usr/bin/env bash
 echo "ok | 0 passed | 0 failed (0ms)"

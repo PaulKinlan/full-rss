@@ -14,7 +14,9 @@ import {
 } from "../../content.ts";
 import { handleRequest } from "../../server.ts";
 
-const SELF_HOST = "full-rss.kinlan-test.workers.dev";
+const SELF_HOST = "fullrss.dev";
+const WORKERS_DEV_HOST = "full-rss.kinlan-test.workers.dev";
+const SELF_HOSTS = new Set([SELF_HOST, WORKERS_DEV_HOST]);
 const SELF_IP = "104.21.99.88";
 const PUBLIC_IP = "93.184.216.34";
 
@@ -86,7 +88,7 @@ const ATOM_FEED = `<?xml version="1.0" encoding="utf-8"?>
 </feed>`;
 
 function dohAnswer(name: string, type: string, overrides?: Record<string, string[]>): Response {
-  const ips = overrides?.[name] ?? (name === SELF_HOST ? [SELF_IP] : [PUBLIC_IP]);
+  const ips = overrides?.[name] ?? (SELF_HOSTS.has(name) ? [SELF_IP] : [PUBLIC_IP]);
   if (type === "A") {
     return new Response(
       JSON.stringify({
@@ -251,6 +253,8 @@ describe("Cloudflare Worker SSRF & egress protections", () => {
           "https://user:pass@example.com/feed.xml",
           `https://${SELF_HOST}/?url=https://example.com/feed.xml`,
           `https://${SELF_HOST}./?url=https://example.com/feed.xml`,
+          `https://${WORKERS_DEV_HOST}/?url=https://example.com/feed.xml`,
+          `https://${WORKERS_DEV_HOST}./?url=https://example.com/feed.xml`,
           `http://${SELF_IP}/feed.xml`,
           `http://[::ffff:${SELF_IP}]/feed.xml`,
         ];

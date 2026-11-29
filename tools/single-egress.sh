@@ -7,22 +7,22 @@
 # globalThis.fetch in a suite makes the bypass look like working code. So the invariant gets a check:
 # outside egress.ts, reaching the network is a build failure.
 #
-# WHAT "REACHING THE NETWORK" MEANS, and why it is not one pattern. Deno exposes several outbound entry
-# points, and a detector that knew only one spelling was the bug this file's header used to have
-# (full-rss-bm0: Deno.connect and a destructured `const { fetch: f } = globalThis` both passed). Three rules,
-# all of them cheap and all in the fail-loud direction:
+# WHAT "REACHING THE NETWORK" MEANS, and why it is not one pattern. JavaScript runtimes (Cloudflare Workers
+# with `nodejs_compat`, Node.js) expose several outbound entry points, and a detector that knew only one
+# spelling was the bug this file's header used to have (full-rss-bm0: raw socket APIs and a destructured
+# `const { fetch: f } = globalThis` both passed). Three rules, all cheap and all in the fail-loud direction:
 #
 #   1. THE PLATFORM FETCH, spelled the ways TypeScript can reach it: `fetch(` as a call, fetch passed as a
 #      value (`= fetch`, `(fetch)`, `[fetch`, `fn(fetch)`), the indirect `globalThis.fetch` / `self.fetch` /
 #      `window.fetch` / `globalThis["fetch"]`, and a DESTRUCTURING or rename of it
 #      (`const { fetch: f } = globalThis`), which is the spelling a rename slips through.
-#   2. THE OTHER OUTBOUND APIs: `Deno.connect`/`connectTls` (raw TCP/TLS), `Deno.createHttpClient`,
-#      `new WebSocket(`/`new EventSource(`/`new XMLHttpRequest(`, and `node:http(s)`/`net`/`tls`/`dgram`/`http2`
-#      imports. These are few, stable, and every one of them bypasses egress.ts exactly as a stray fetch does.
-#      `Deno.resolveDns` is on the list too: it is not a request, but it is the DNS half of the policy and the
-#      only legitimate caller is egress.ts.
-#   3. INBOUND LISTENERS, `Deno.serve`/`Deno.listen`, are allowed in server.ts and nowhere else: a second
-#      listener is a second service, and it would not be going through the request path either.
+#   2. THE OTHER OUTBOUND APIs: `new WebSocket(`/`new EventSource(`/`new XMLHttpRequest(`,
+#      `node:http(s)`/`http2`/`net`/`tls`/`dgram`/`dns`/`dns/promises` imports, `undici`, and
+#      `cloudflare:sockets` raw TCP/TLS sockets. Every one of them bypasses egress.ts exactly as a stray
+#      fetch does; DNS is the other half of the policy and its only legitimate caller is egress.ts.
+#   3. ROGUE INBOUND LISTENERS: `addEventListener("fetch", ...)` and `createServer(`. This service is a
+#      single ES Module Cloudflare Worker exported from `worker.ts`; no module may register a second listener
+#      or spin up a raw socket server.
 #
 # SCOPE. Every `*.ts` file in the tree except two, where a reference is legitimate:
 #   * egress.ts itself, the one implementation;
@@ -30,7 +30,7 @@
 # A `.ts` file under tools/ is checked too - the rule is cheap to satisfy and there is no reason to carve out
 # a second allowlist that could quietly grow to hide the thing it exists to catch.
 #
-# TWO DELIBERATE LIMITS, both in the "fail loudly" direction:
+# DELIBERATE LIMITS, all in the "fail loudly" direction:
 #   * whole-line comments are skipped, so documentation may discuss the fetch it forbids - but a TRAILING
 #     comment that spells `fetch(` still fails its line. Rewording such a comment is cheaper than a checker
 #     clever enough to parse TypeScript.
@@ -53,14 +53,13 @@ EGRESS="$ROOT/egress.ts"
 # can prove each alternative fires - a lint nobody exercised is a lint that fails open.
 PATTERN='(^|[^A-Za-z0-9_$.])fetch\(|(self|window|globalThis)[[:space:]]*(\.[[:space:]]*fetch|\[[[:space:]]*["'\'']fetch["'\''])|=[[:space:]]*fetch[[:space:]]*[;,)]|[(,][[:space:]]*fetch[[:space:]]*[),]|\{[^{}]*\bfetch\b[^{}]*\}[[:space:]]*=[^=]'
 
-# The other ways out, and the DNS half of the policy. `node:` and `cloudflare:sockets` imports are matched
-# on the specifier so `import("node:http")`, `import("node:dns/promises")` and `import("cloudflare:sockets")`
-# all count.
-NETWORK_PATTERN='Deno\.(connect|connectTls|createHttpClient|resolveDns)[[:space:]]*\(|new[[:space:]]+(WebSocket|EventSource|XMLHttpRequest)[[:space:]]*\(|(^|[^A-Za-z0-9_$.])(WebSocket|EventSource)\(|["'\'']node:(http|https|http2|net|tls|dgram|dns(/promises)?)["'\'']|["'\'']cloudflare:sockets["'\'']'
+# The other ways out, and the DNS half of the policy. `node:`, `undici`, and `cloudflare:sockets` imports are
+# matched on the specifier so `import("node:http")`, `import("node:dns/promises")`, `import("undici")`, and
+# `import("cloudflare:sockets")` all count.
+NETWORK_PATTERN='new[[:space:]]+(WebSocket|EventSource|XMLHttpRequest)[[:space:]]*\(|(^|[^A-Za-z0-9_$.])(WebSocket|EventSource)\(|["'\'']node:(http|https|http2|net|tls|dgram|dns(/promises)?)["'\'']|["'\'']cloudflare:sockets["'\'']|["'\'']undici["'\'']'
 
-# Inbound listeners: legitimate in server.ts and nowhere else.
-INBOUND_PATTERN='Deno\.(serve|listen)(Tls)?[[:space:]]*\('
-INBOUND_ALLOWED="$ROOT/server.ts"
+# Rogue inbound listeners: traffic enters only through worker.ts's ES Module export.
+INBOUND_PATTERN='addEventListener[[:space:]]*\([[:space:]]*["'\'']fetch["'\'']|(^|[^A-Za-z0-9_$.])createServer[[:space:]]*\('
 
 violations=0
 report() { # $1 = file, $2 = line text, $3 = message
@@ -87,19 +86,18 @@ while IFS= read -r -d '' file; do
       grep -E "$NETWORK_PATTERN" |
       sed 's|^\([0-9]*\):|\1:|'
   )
-  if [ "$file" != "$INBOUND_ALLOWED" ]; then
-    while IFS= read -r hit; do
-      [ -z "$hit" ] && continue
-      report "$file" "$hit" "listeners belong in server.ts"
-    done < <(
-      grep -nvE '^[[:space:]]*(//|/\*|\*)' "$file" 2>/dev/null |
-        grep -E "$INBOUND_PATTERN" |
-        sed 's|^\([0-9]*\):|\1:|'
-    )
-  fi
+  while IFS= read -r hit; do
+    [ -z "$hit" ] && continue
+    report "$file" "$hit" "HTTP ingress belongs in worker.ts's ES Module export"
+  done < <(
+    grep -nvE '^[[:space:]]*(//|/\*|\*)' "$file" 2>/dev/null |
+      grep -E "$INBOUND_PATTERN" |
+      sed 's|^\([0-9]*\):|\1:|'
+  )
 done < <(
   find "$ROOT" -name '*.ts' -not -name '*.d.ts' -type f \
-    -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path "$ROOT/tests/*" \
+    -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/.wrangler/*' \
+    -not -path "$ROOT/tests/*" \
     -print0 | sort -z
 )
 

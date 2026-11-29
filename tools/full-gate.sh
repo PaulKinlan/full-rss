@@ -25,7 +25,7 @@ _ENV_FAST=${FAST_GATE_RUNNER-}; _ENV_FULL=${FULL_TIER_CMD-}; _ENV_STATIC=${STATI
 [ -n "$_ENV_FULL" ] && FULL_TIER_CMD=$_ENV_FULL
 [ -n "$_ENV_STATIC" ] && STATIC_CMD=$_ENV_STATIC
 STATIC_CMD=${STATIC_CMD:-true}
-FULL_TIER_CMD=${FULL_TIER_CMD:-deno test tests/unit tests/integration}
+FULL_TIER_CMD=${FULL_TIER_CMD:-npm test}
 : "${FULL_TIER_CMD:?tools/gate.conf did not set FULL_TIER_CMD and no override was given}"
 
 rc=0

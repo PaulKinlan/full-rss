@@ -8,10 +8,11 @@
 
   Aliasing `turndown` to this module in `wrangler.jsonc` and `vitest.config.ts` parses string inputs
   through `@mixmark-io/domino` using the exact same `<x-turndown id="turndown-root">` wrapper as
-  `turndown.es.js`, giving byte-for-byte parity with Node/Deno without touching `content.ts` or
+  `turndown.es.js`, giving byte-for-byte parity with Node without touching `content.ts` or
   polluting globals.
 */
 
+// @ts-expect-error -- @mixmark-io/domino ships a non-module .d.ts
 import domino from "@mixmark-io/domino";
 // @ts-expect-error -- internal ESM build imported directly to avoid recursing through the alias
 import BaseTurndownService from "../node_modules/turndown/lib/turndown.browser.es.js";

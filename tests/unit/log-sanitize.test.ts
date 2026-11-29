@@ -10,6 +10,7 @@
 // Same house rules as the other unit suites: nothing here opens a socket, touches KV or depends on another
 // test - every case is a function call on a string, except the cost test, which measures against a fixed
 // budget rather than against the machine's speed on the day.
+import { test } from "vitest";
 import {
   assert,
   assertEqual,
@@ -22,7 +23,7 @@ import {
   sanitizeForLog,
 } from "../../log-sanitize.ts";
 
-Deno.test("a short log value is unchanged by the length bound", () => {
+test("a short log value is unchanged by the length bound", () => {
   assertEqual(
     sanitizeForLog("Failed to fetch the feed: boom"),
     "Failed to fetch the feed: boom",
@@ -30,7 +31,7 @@ Deno.test("a short log value is unchanged by the length bound", () => {
   );
 });
 
-Deno.test("an oversized attacker-controlled log value is truncated with a count", () => {
+test("an oversized attacker-controlled log value is truncated with a count", () => {
   // A feed may link to a megabyte-long path, and the URL is the log line: unbounded, one item is a
   // megabyte of log write per request (full-rss-d2m).
   const line = sanitizeForLog("https://evil.example/" + "a".repeat(100_000));
@@ -43,7 +44,7 @@ Deno.test("an oversized attacker-controlled log value is truncated with a count"
   );
 });
 
-Deno.test("truncation keeps the redactions: a secret tail is still not logged", () => {
+test("truncation keeps the redactions: a secret tail is still not logged", () => {
   // The redaction happens before the cut, so the query is already gone; what survives the cut is the prefix
   // of the path, which holds no secret. (A short value loses nothing: see the test above.)
   const long = "https://evil.example/" + "a".repeat(100_000) +
@@ -54,7 +55,7 @@ Deno.test("truncation keeps the redactions: a secret tail is still not logged", 
   assertIncludes(line, "...[truncated ", "the cut is announced");
 });
 
-Deno.test("truncation never splits a surrogate pair", () => {
+test("truncation never splits a surrogate pair", () => {
   // One leading char shifts the cut into the middle of an emoji, which would otherwise emit half a code
   // point (a lone surrogate) into the log.
   const line = sanitizeForLog("a" + "😀".repeat(2000));
@@ -77,7 +78,7 @@ Deno.test("truncation never splits a surrogate pair", () => {
   }
 });
 
-Deno.test("a long log value costs bounded time, not quadratic", () => {
+test("a long log value costs bounded time, not quadratic", () => {
   // The redactions are single forward passes over at most MAX_LOG_SCAN characters, so the cost of a log value
   // does not grow with the value at all (full-rss-9ey). The regression this guards: the userinfo pattern had
   // to find a literal '@', so on an '@'-free value it backtracked from every start position to the end -
@@ -102,7 +103,7 @@ Deno.test("a long log value costs bounded time, not quadratic", () => {
 
 // --- sanitizeForLog ---------------------------------------------------------------------------------------
 
-Deno.test("log lines lose control characters and userinfo, and keep the rest", () => {
+test("log lines lose control characters and userinfo, and keep the rest", () => {
   assertEqual(
     sanitizeForLog("https://example.com/a\r\nEVIL: forged line"),
     "https://example.com/aEVIL: forged line",
@@ -156,7 +157,7 @@ Deno.test("log lines lose control characters and userinfo, and keep the rest", (
   );
 });
 
-Deno.test("userinfo is masked even when the '@' sits past the length bound", () => {
+test("userinfo is masked even when the '@' sits past the length bound", () => {
   // Regression (full-rss-al9): the length cut used to be applied BEFORE the redactions, so a userinfo longer
   // than MAX_LOG_CHARS never matched and was logged verbatim — `http://user:secretpasswordaaa...`. The bound
   // is a LOG-WRITE bound, never a licence to emit a secret whose delimiter was past it.
@@ -173,7 +174,7 @@ Deno.test("userinfo is masked even when the '@' sits past the length bound", () 
   );
 });
 
-Deno.test("a password is masked whichever legal userinfo character it contains", () => {
+test("a password is masked whichever legal userinfo character it contains", () => {
   // Regression (full-rss-96w): an earlier version of the authority scan stopped at ', ", < and > on the theory
   // that a URL authority cannot contain them, so a password holding one was logged verbatim - while the regex
   // it replaced had masked it. WHATWG retains all four in userinfo, so they are userinfo here too.
@@ -188,7 +189,7 @@ Deno.test("a password is masked whichever legal userinfo character it contains",
   }
 });
 
-Deno.test("userinfo masking reads through the last '@', not the first", () => {
+test("userinfo masking reads through the last '@', not the first", () => {
   // A password may contain an '@'. Masking to the first one would log the rest of it.
   assertEqual(
     sanitizeForLog("http://user:p@ss@evil.example/x"),
@@ -197,7 +198,7 @@ Deno.test("userinfo masking reads through the last '@', not the first", () => {
   );
 });
 
-Deno.test("an '@' in the path is not userinfo and is left alone", () => {
+test("an '@' in the path is not userinfo and is left alone", () => {
   assertEqual(
     sanitizeForLog("https://example.com/@user/profile"),
     "https://example.com/@user/profile",
@@ -205,7 +206,7 @@ Deno.test("an '@' in the path is not userinfo and is left alone", () => {
   );
 });
 
-Deno.test("userinfo is masked in WHATWG's other authority spellings, not just '://'", () => {
+test("userinfo is masked in WHATWG's other authority spellings, not just '://'", () => {
   // Regression (full-rss-1xy): the anchor was a literal '://', so credentials behind the other spellings a
   // WHATWG parser accepts reached logs verbatim. A special scheme reads ANY run of '/' and '\' after its
   // colon as the authority delimiter - or none at all (full-rss-xv3) - and a scheme-relative reference
@@ -252,7 +253,7 @@ Deno.test("userinfo is masked in WHATWG's other authority spellings, not just ':
   );
 });
 
-Deno.test("colon-and-slash text that is not an authority is left alone", () => {
+test("colon-and-slash text that is not an authority is left alone", () => {
   // The anchor needs a scheme token (WHATWG's grammar: a letter, then letters/digits/+/-/.), so timestamps
   // and ratios never mask, and a Windows path without an '@' has nothing to mask.
   assertEqual(
@@ -277,7 +278,7 @@ Deno.test("colon-and-slash text that is not an authority is left alone", () => {
   );
 });
 
-Deno.test("a doubled slash inside a path masks liberally rather than leaking", () => {
+test("a doubled slash inside a path masks liberally rather than leaking", () => {
   // The scheme-relative anchor cannot tell a path's '//' from a reference's '//' without parsing, and
   // masking one thing too many is the safe direction (the maskUserinfo docblock): a path '//b@cdn' is
   // masked even though a URL parser would call it path.
@@ -288,7 +289,7 @@ Deno.test("a doubled slash inside a path masks liberally rather than leaking", (
   );
 });
 
-Deno.test("an authority that runs past the scan window is masked fail-closed", () => {
+test("an authority that runs past the scan window is masked fail-closed", () => {
   // MAX_LOG_SCAN bounds the work (full-rss-9ey), so on a value longer than the window the '@' that ends a
   // userinfo can sit outside anything this function looks at. Masking the whole visible authority is the
   // fail-closed answer; emitting it is the original leak again, one window further out.

@@ -5,10 +5,10 @@
 // pure module with its own suite (log-sanitize.test.ts) since full-rss-had, so a sanitizer change does not run
 // the network policy's cases and vice versa. Everything here is offline:
 //   * DNS is exercised through an explicit `resolveDns` stub (parseFetchableUrl's options exist for exactly
-//     this — an explicit resolver is always consulted, permission gate or not);
+//     this), or through a stubbed `globalThis.fetch` answering DoH queries for the default-resolver tests;
 //   * redirects are exercised through a stubbed globalThis.fetch, the same way server.test.ts stubs it;
-//   * the DEFAULT resolver is never touched: without --allow-net its permission gate skips the DNS layer,
-//     which is the behaviour the integration suites depend on, so one test pins it.
+//   * nothing ever touches the real network.
+import { test } from "vitest";
 import { assert, assertEqual, assertRejects } from "../asserts.ts";
 import {
   guardedFetch,
@@ -50,48 +50,51 @@ const PUBLIC_AAAA = ["2606:4700:10::ac42:93f3"];
 const resolver = (answers: string[]) => () => Promise.resolve(answers);
 
 /**
- * Model a runtime WITH outbound networking and a chosen `Deno.resolveDns`, for the paths that only the
- * DEFAULT resolver reaches (an explicit `resolveDns` option bypasses it entirely). Used by the tests that
- * pin what a partial DNS failure does - nothing is fetched and no real lookup happens.
+ * Model Cloudflare DoH responses for the DEFAULT resolver path (an explicit `resolveDns` option bypasses it
+ * entirely). Used by the tests that pin what a partial DNS failure or NODATA does - nothing reaches the
+ * real network.
  */
 async function withDefaultResolver(
   resolveDns: (hostname: string, type: "A" | "AAAA") => Promise<string[]>,
   body: () => Promise<void>,
 ): Promise<void> {
-  const dns = Object.getOwnPropertyDescriptor(Deno, "resolveDns");
-  const permission = Object.getOwnPropertyDescriptor(
-    Deno.permissions,
-    "querySync",
-  );
-  Object.defineProperty(Deno, "resolveDns", {
-    configurable: true,
-    value: resolveDns,
-  });
-  Object.defineProperty(Deno.permissions, "querySync", {
-    configurable: true,
-    value: () => ({ state: "granted" }),
-  });
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const raw = typeof input === "string"
+      ? input
+      : input instanceof URL
+      ? input.href
+      : input.url;
+    const u = new URL(raw);
+    const hostname = u.searchParams.get("name") ?? "";
+    const type = (u.searchParams.get("type") ?? "A") as "A" | "AAAA";
+    const ips = await resolveDns(hostname, type);
+    const recordType = type === "A" ? 1 : 28;
+    return new Response(
+      JSON.stringify({
+        Status: 0,
+        Answer: ips.map((data) => ({ type: recordType, data })),
+      }),
+      { status: 200, headers: { "content-type": "application/dns-json" } },
+    );
+  }) as typeof globalThis.fetch;
   try {
     await body();
   } finally {
-    if (dns) Object.defineProperty(Deno, "resolveDns", dns);
-    else Reflect.deleteProperty(Deno, "resolveDns");
-    if (permission) {
-      Object.defineProperty(Deno.permissions, "querySync", permission);
-    } else Reflect.deleteProperty(Deno.permissions, "querySync");
+    globalThis.fetch = original;
   }
 }
 
 // --- parseFetchableUrl: what may be fetched ------------------------------------------------------------
 
-Deno.test("a public http(s) URL with public answers parses", async () => {
+test("a public http(s) URL with public answers parses", async () => {
   const url = await parseFetchableUrl("https://example.com/post/1?x=2", {
     resolveDns: resolver(PUBLIC_A),
   });
   assertEqual(url.hostname, "example.com", "hostname");
 });
 
-Deno.test("an unparseable URL keeps the historical Invalid URL error", async () => {
+test("an unparseable URL keeps the historical Invalid URL error", async () => {
   await assertRejects(
     () => parseFetchableUrl("not a url"),
     "Invalid URL not a url",
@@ -99,7 +102,7 @@ Deno.test("an unparseable URL keeps the historical Invalid URL error", async () 
   );
 });
 
-Deno.test("non-http schemes are blocked", async () => {
+test("non-http schemes are blocked", async () => {
   for (const scheme of ["file:///etc/passwd", "ftp://example.com/x"]) {
     await assertRejects(
       () => parseFetchableUrl(scheme),
@@ -109,7 +112,7 @@ Deno.test("non-http schemes are blocked", async () => {
   }
 });
 
-Deno.test("a URL carrying credentials is blocked", async () => {
+test("a URL carrying credentials is blocked", async () => {
   await assertRejects(
     () =>
       parseFetchableUrl("https://user:secret@example.com/feed", {
@@ -120,7 +123,7 @@ Deno.test("a URL carrying credentials is blocked", async () => {
   );
 });
 
-Deno.test("private and reserved IPv4 literals are blocked, public ones are not", async () => {
+test("private and reserved IPv4 literals are blocked, public ones are not", async () => {
   const blocked = [
     "http://0.0.0.0/",
     "http://10.0.0.5/",
@@ -173,7 +176,7 @@ Deno.test("private and reserved IPv4 literals are blocked, public ones are not",
   );
 });
 
-Deno.test("private and reserved IPv6 literals are blocked, public ones are not", async () => {
+test("private and reserved IPv6 literals are blocked, public ones are not", async () => {
   // The explicit resolver makes a fall-through loud: a bracketed literal that somehow failed to parse as an
   // address would be treated as a name, resolved to a public answer, and allowed - failing this test.
   const blocked = [
@@ -235,7 +238,7 @@ Deno.test("private and reserved IPv6 literals are blocked, public ones are not",
   }
 });
 
-Deno.test("Teredo addresses are judged by the client IPv4 they carry, which is stored inverted", async () => {
+test("Teredo addresses are judged by the client IPv4 they carry, which is stored inverted", async () => {
   // 2001:0000:<server IPv4>:<flags + port>:<client IPv4, bitwise NOT> (RFC 4380). The last 32 bits are the
   // complement of the client address, so a checker that read the stored bits literally would block every
   // client below 240.0.0.0/4 instead of the private ones (full-rss-sc4).
@@ -273,7 +276,7 @@ Deno.test("Teredo addresses are judged by the client IPv4 they carry, which is s
   );
 });
 
-Deno.test("local names are blocked before any DNS lookup", async () => {
+test("local names are blocked before any DNS lookup", async () => {
   let resolved = false;
   const spy = () => {
     resolved = true;
@@ -303,7 +306,7 @@ Deno.test("local names are blocked before any DNS lookup", async () => {
   );
 });
 
-Deno.test("a name resolving to a private address is blocked, mixed answers included", async () => {
+test("a name resolving to a private address is blocked, mixed answers included", async () => {
   await assertRejects(
     () =>
       parseFetchableUrl("https://box.attacker.tld/", {
@@ -330,7 +333,7 @@ Deno.test("a name resolving to a private address is blocked, mixed answers inclu
   );
 });
 
-Deno.test("a failing or empty resolver blocks the name (fail closed)", async () => {
+test("a failing or empty resolver blocks the name (fail closed)", async () => {
   await assertRejects(
     () =>
       parseFetchableUrl("https://gone.example/", {
@@ -347,7 +350,7 @@ Deno.test("a failing or empty resolver blocks the name (fail closed)", async () 
   );
 });
 
-Deno.test("a rejected A lookup refuses the URL instead of validating only the AAAA answers (full-rss-2h8)", async () => {
+test("a rejected A lookup refuses the URL instead of validating only the AAAA answers (full-rss-2h8)", async () => {
   // The attack: make the A query fail (SERVFAIL, a timeout, a rate limit) and answer AAAA with something
   // public. The old all-settled merge dropped the rejection, so the URL was accepted with no IPv4 answer
   // ever checked, and getaddrinfo at fetch time could still return the private A record.
@@ -366,7 +369,7 @@ Deno.test("a rejected A lookup refuses the URL instead of validating only the AA
   );
 });
 
-Deno.test("a rejected AAAA lookup refuses the URL the same way", async () => {
+test("a rejected AAAA lookup refuses the URL the same way", async () => {
   await withDefaultResolver(
     (_hostname, type) =>
       type === "AAAA"
@@ -382,12 +385,11 @@ Deno.test("a rejected AAAA lookup refuses the URL the same way", async () => {
   );
 });
 
-Deno.test("a host with only one address family stays fetchable (NODATA is not a failure)", async () => {
-  // Deno reports "no records of that type" as a NotFound rejection, not an empty array (measured:
-  // ipv4.google.com has no AAAA, ipv6.google.com has no A). Failing closed on that would refuse every
-  // v4-only and v6-only host, so the distinction is the fix, not a tolerance.
-  const noRecords = () =>
-    Promise.reject(new Deno.errors.NotFound("proto error: no records found"));
+test("a host with only one address family stays fetchable (NODATA is not a failure)", async () => {
+  // DoH reports "no records of that type" (NODATA) as Status 0 with an empty Answer array (e.g. an IPv4-only
+  // host has no AAAA, an IPv6-only host has no A). Failing closed on NODATA would refuse every single-stack
+  // host, while an empty combined answer set still refuses the URL.
+  const noRecords = () => Promise.resolve<string[]>([]);
   await withDefaultResolver(
     (_hostname, type) => type === "A" ? Promise.resolve(PUBLIC_A) : noRecords(),
     async () => {
@@ -421,14 +423,12 @@ Deno.test("a host with only one address family stays fetchable (NODATA is not a 
   );
 });
 
-Deno.test("a private answer in the surviving family still blocks", async () => {
+test("a private answer in the surviving family still blocks", async () => {
   // The merge is not the only guard: when one family is NODATA the other family's answers are classified
   // exactly as before, so the 2h8 fix cannot be read as "A-only hosts skip the check".
   await withDefaultResolver(
     (_hostname, type) =>
-      type === "A" ? Promise.resolve(["10.0.0.5"]) : Promise.reject(
-        new Deno.errors.NotFound("proto error: no records found"),
-      ),
+      type === "A" ? Promise.resolve(["10.0.0.5"]) : Promise.resolve([]),
     async () => {
       await assertRejects(
         () => parseFetchableUrl("https://v4-private.example/feed"),
@@ -439,20 +439,13 @@ Deno.test("a private answer in the surviving family still blocks", async () => {
   );
 });
 
-Deno.test("a missing DNS API fails closed when outbound networking is available", async () => {
-  // Model a runtime without resolveDns but with net permission; no actual lookup or fetch is performed.
-  const dns = Object.getOwnPropertyDescriptor(Deno, "resolveDns");
-  const permission = Object.getOwnPropertyDescriptor(
-    Deno.permissions,
-    "querySync",
-  );
-  Object.defineProperty(Deno, "resolveDns", {
+test("a missing DNS transport fails closed", async () => {
+  // Model a runtime where globalThis.fetch (the DoH transport) is unavailable; no actual lookup happens.
+  const originalFetch = globalThis.fetch;
+  Object.defineProperty(globalThis, "fetch", {
     configurable: true,
+    writable: true,
     value: undefined,
-  });
-  Object.defineProperty(Deno.permissions, "querySync", {
-    configurable: true,
-    value: () => ({ state: "granted" }),
   });
   try {
     await assertRejects(
@@ -467,20 +460,45 @@ Deno.test("a missing DNS API fails closed when outbound networking is available"
       "a public literal remains fetchable",
     );
   } finally {
-    if (dns) Object.defineProperty(Deno, "resolveDns", dns);
-    else Reflect.deleteProperty(Deno, "resolveDns");
-    if (permission) {
-      Object.defineProperty(Deno.permissions, "querySync", permission);
-    } else Reflect.deleteProperty(Deno.permissions, "querySync");
+    Object.defineProperty(globalThis, "fetch", {
+      configurable: true,
+      writable: true,
+      value: originalFetch,
+    });
   }
 });
 
-Deno.test("the default resolver's DNS layer is skipped without net permission", async () => {
-  // The unit and integration suites run under `deno test --allow-env`: no net permission, so egress is
-  // impossible and the default resolver's permission gate must skip the DNS layer rather than fail every
-  // hostname. This is the behaviour the server suite's stubbed-fetch tests rely on.
-  const url = await parseFetchableUrl("https://example.com/feed.xml");
-  assertEqual(url.hostname, "example.com", "hostname");
+test("the default resolver queries Cloudflare DoH for both A and AAAA records", async () => {
+  const seenTypes: string[] = [];
+  await withStubbedFetch(
+    (url) => {
+      const u = new URL(url);
+      assertEqual(
+        u.origin + u.pathname,
+        "https://cloudflare-dns.com/dns-query",
+        "DoH endpoint",
+      );
+      assertEqual(u.searchParams.get("name"), "example.com", "queried host");
+      const type = u.searchParams.get("type") ?? "";
+      seenTypes.push(type);
+      return new Response(
+        JSON.stringify({
+          Status: 0,
+          Answer: type === "A" ? [{ type: 1, data: PUBLIC_A[0] }] : [],
+        }),
+        { status: 200, headers: { "content-type": "application/dns-json" } },
+      );
+    },
+    async () => {
+      const url = await parseFetchableUrl("https://example.com/feed.xml");
+      assertEqual(url.hostname, "example.com", "hostname");
+    },
+  );
+  assertEqual(
+    seenTypes.sort().join(","),
+    "A,AAAA",
+    "both A and AAAA queries ran",
+  );
 });
 
 // --- self-reference: this service may not fetch itself ------------------------------------------------
@@ -491,7 +509,7 @@ Deno.test("the default resolver's DNS layer is skipped without net permission", 
 // CONFIGURATION rather than from the request, which is client-controlled (full-rss-647); anything on either is
 // refused (full-rss-qxz).
 
-Deno.test("a URL on this service's own host is refused, whatever its scheme, path or spelling", async () => {
+test("a URL on this service's own host is refused, whatever its scheme, path or spelling", async () => {
   for (
     const url of [
       "https://service.test/?url=https%3A%2F%2Fevil.test%2Ffeed.xml",
@@ -511,7 +529,7 @@ Deno.test("a URL on this service's own host is refused, whatever its scheme, pat
   }
 });
 
-Deno.test("an origin written with a terminal dot is still this service", async () => {
+test("an origin written with a terminal dot is still this service", async () => {
   // The caller's own origin spelling must not swap the hole around: both sides are normalised.
   await assertRejects(
     () =>
@@ -523,7 +541,7 @@ Deno.test("an origin written with a terminal dot is still this service", async (
   );
 });
 
-Deno.test("the own-host check is exact: another port, host or subdomain is not this service", async () => {
+test("the own-host check is exact: another port, host or subdomain is not this service", async () => {
   for (
     const url of [
       "https://service.test:8443/feed.xml",
@@ -543,12 +561,14 @@ Deno.test("the own-host check is exact: another port, host or subdomain is not t
   }
 });
 
-Deno.test("no self origins configured means the check never fires", async () => {
-  const url = await parseFetchableUrl("https://service.test/feed.xml");
+test("no self origins configured means the check never fires", async () => {
+  const url = await parseFetchableUrl("https://service.test/feed.xml", {
+    resolveDns: resolver(PUBLIC_A),
+  });
   assertEqual(url.hostname, "service.test", "hostname");
 });
 
-Deno.test("a redirect back to this service's own host is refused before that hop is fetched", async () => {
+test("a redirect back to this service's own host is refused before that hop is fetched", async () => {
   const fetched: string[] = [];
   await withStubbedFetch(
     (url) => {
@@ -564,6 +584,7 @@ Deno.test("a redirect back to this service's own host is refused before that hop
       await assertRejects(
         () =>
           guardedFetch("https://elsewhere.test/feed.xml", {
+            resolveDns: resolver(PUBLIC_A),
             selfOrigins: ["https://service.test"],
           }),
         "this service's own address",
@@ -574,7 +595,7 @@ Deno.test("a redirect back to this service's own host is refused before that hop
   );
 });
 
-Deno.test("a redirect to this service by a terminal-dot spelling is refused too", async () => {
+test("a redirect to this service by a terminal-dot spelling is refused too", async () => {
   const fetched: string[] = [];
   await withStubbedFetch(
     (url) => {
@@ -588,6 +609,7 @@ Deno.test("a redirect to this service by a terminal-dot spelling is refused too"
       await assertRejects(
         () =>
           guardedFetch("https://elsewhere.test/feed.xml", {
+            resolveDns: resolver(PUBLIC_A),
             selfOrigins: ["https://service.test"],
           }),
         "this service's own address",
@@ -598,7 +620,7 @@ Deno.test("a redirect to this service by a terminal-dot spelling is refused too"
   );
 });
 
-Deno.test("this service's own IP literal is refused", async () => {
+test("this service's own IP literal is refused", async () => {
   // The host comparison is one exact key, so it cannot see the same service spelled by address. That spelling
   // reopened the loop (full-rss-647).
   await assertRejects(
@@ -628,7 +650,7 @@ Deno.test("this service's own IP literal is refused", async () => {
   );
 });
 
-Deno.test("an IP literal is refused when this deployment's own addresses are unknown", async () => {
+test("an IP literal is refused when this deployment's own addresses are unknown", async () => {
   // `selfAddresses: null` is how the server says "this deployment has addresses, but the lookup did not give
   // them to me". The old code skipped the literal comparison on an empty answer, so the guard vanished exactly
   // when it was needed and nothing said so (full-rss-pxq). An unknown identity cannot rule a literal out, so it
@@ -670,7 +692,7 @@ Deno.test("an IP literal is refused when this deployment's own addresses are unk
   );
 });
 
-Deno.test("a shared CDN address is not an identity: an unrelated feed on our address is fetchable", () => {
+test("a shared CDN address is not an identity: an unrelated feed on our address is fetchable", () => {
   // Regression (full-rss-og0): comparing a target's RESOLVED addresses against ours refused every ordinary
   // feed behind the same CDN or reverse proxy, which is most of them for a hosted deployment. Only the
   // literal spelling is judged by address now.
@@ -698,7 +720,7 @@ Deno.test("a shared CDN address is not an identity: an unrelated feed on our add
   })();
 });
 
-Deno.test("a self address is compared by value, not by spelling", async () => {
+test("a self address is compared by value, not by spelling", async () => {
   // `new URL` canonicalises a literal, and so must the comparison: an IPv6 self address must be refused in any
   // of its compressed spellings.
   await assertRejects(
@@ -711,7 +733,7 @@ Deno.test("a self address is compared by value, not by spelling", async () => {
   );
 });
 
-Deno.test("a v6 spelling of an own IPv4 address is the same address", async () => {
+test("a v6 spelling of an own IPv4 address is the same address", async () => {
   // The guard compares addresses BY VALUE, and the same host has more than one spelling: the IPv4-mapped
   // `::ffff:a.b.c.d`, NAT64 `64:ff9b::/96`, 6to4 and the deprecated translated/compatible forms all CARRY the
   // IPv4 address. Keying those as plain v6 groups gave one host two spellings the self-reference guard could not
@@ -753,7 +775,7 @@ Deno.test("a v6 spelling of an own IPv4 address is the same address", async () =
   }
 });
 
-Deno.test("the local-use NAT64 prefix is refused as non-global, not as a spelling of our IPv4", async () => {
+test("the local-use NAT64 prefix is refused as non-global, not as a spelling of our IPv4", async () => {
   // RFC 6052 puts the IPv4 address in the last 32 bits of the WELL-KNOWN prefix 64:ff9b::/96 only. RFC 8215's
   // local-use prefix 64:ff9b:1::/48 is a different /48 whose suffix is operator-chosen, so reading its low 32
   // bits as an IPv4 address conflated an unrelated IPv6 host with whatever those bits spelled - a wildcard that
@@ -803,7 +825,7 @@ Deno.test("the local-use NAT64 prefix is refused as non-global, not as a spellin
   }
 });
 
-Deno.test("self hosts come from configuration, parsed strictly", () => {
+test("self hosts come from configuration, parsed strictly", () => {
   assertEqual(parseSelfHosts(undefined).length, 0, "unset means unconfigured");
   assertEqual(parseSelfHosts("").length, 0, "empty means unconfigured");
   assertEqual(
@@ -856,7 +878,7 @@ Deno.test("self hosts come from configuration, parsed strictly", () => {
   }
 });
 
-Deno.test("resolveSelfAddresses uses a literal as its own address and resolves a name", async () => {
+test("resolveSelfAddresses uses a literal as its own address and resolves a name", async () => {
   // `?.join()` so a null (unknown) answer fails the equality instead of the type check: these two shapes must
   // be known, and the tests below pin what makes a set unknown.
   assertEqual(
@@ -889,7 +911,7 @@ Deno.test("resolveSelfAddresses uses a literal as its own address and resolves a
   );
 });
 
-Deno.test("a partial self-address resolution is an unknown, not a partial answer", async () => {
+test("a partial self-address resolution is an unknown, not a partial answer", async () => {
   // Regression (full-rss-0b2): with two configured hosts and a transient DNS failure on one, the old code
   // returned the surviving host's address alone. The caller cannot tell that from a complete answer, so the
   // failing host's own IP-literal spelling went unguarded for the whole cache TTL - the reviewer's driver
@@ -923,7 +945,7 @@ Deno.test("a partial self-address resolution is an unknown, not a partial answer
   );
 });
 
-Deno.test("a self host that resolves to no records is an unknown, not a known-empty answer", async () => {
+test("a self host that resolves to no records is an unknown, not a known-empty answer", async () => {
   // NODATA on our own name is a misconfiguration, not knowledge: an answer of zero records leaves this
   // deployment's address unknown, so the set is null and the literal guard fails closed (full-rss-0b2).
   assertEqual(
@@ -935,7 +957,7 @@ Deno.test("a self host that resolves to no records is an unknown, not a known-em
 
 // --- guardedFetch: redirects re-validated ----------------------------------------------------------------
 
-Deno.test("a direct 200 is returned as-is and fetched with manual redirects and a timeout", async () => {
+test("a direct 200 is returned as-is and fetched with manual redirects and a timeout", async () => {
   await withStubbedFetch(
     (url, init) => {
       assertEqual(url, "https://example.com/feed.xml", "the fetched URL");
@@ -944,14 +966,16 @@ Deno.test("a direct 200 is returned as-is and fetched with manual redirects and 
       return new Response("<feed/>", { status: 200 });
     },
     async () => {
-      const res = await guardedFetch("https://example.com/feed.xml");
+      const res = await guardedFetch("https://example.com/feed.xml", {
+        resolveDns: resolver(PUBLIC_A),
+      });
       assertEqual(res.status, 200, "status");
       assertEqual(await res.text(), "<feed/>", "body");
     },
   );
 });
 
-Deno.test("a URL object is validated before the first fetch", async () => {
+test("a URL object is validated before the first fetch", async () => {
   let calls = 0;
   await withStubbedFetch(
     () => {
@@ -968,20 +992,22 @@ Deno.test("a URL object is validated before the first fetch", async () => {
         ]
       ) {
         await assertRejects(
-          () => guardedFetch(new URL(raw)),
+          () => guardedFetch(new URL(raw), { resolveDns: resolver(PUBLIC_A) }),
           "Blocked URL",
           `URL object ${raw} is refused`,
         );
       }
       assertEqual(calls, 0, "no forbidden URL reached fetch");
-      const res = await guardedFetch(new URL("https://example.com/feed.xml"));
+      const res = await guardedFetch(new URL("https://example.com/feed.xml"), {
+        resolveDns: resolver(PUBLIC_A),
+      });
       assertEqual(res.status, 200, "valid URL objects still fetch");
       assertEqual(calls, 1, "the valid target reached fetch");
     },
   );
 });
 
-Deno.test("a public-to-public redirect is followed", async () => {
+test("a public-to-public redirect is followed", async () => {
   await withStubbedFetch(
     (url) =>
       url === "https://cdn.example/feed.xml"
@@ -991,13 +1017,15 @@ Deno.test("a public-to-public redirect is followed", async () => {
         })
         : new Response("<feed/>", { status: 200 }),
     async () => {
-      const res = await guardedFetch("https://cdn.example/feed.xml");
+      const res = await guardedFetch("https://cdn.example/feed.xml", {
+        resolveDns: resolver(PUBLIC_A),
+      });
       assertEqual(res.status, 200, "status after the redirect");
     },
   );
 });
 
-Deno.test("a redirect to a private network is refused, even mid-chain", async () => {
+test("a redirect to a private network is refused, even mid-chain", async () => {
   await withStubbedFetch(
     () =>
       new Response("", {
@@ -1006,7 +1034,10 @@ Deno.test("a redirect to a private network is refused, even mid-chain", async ()
       }),
     async () => {
       await assertRejects(
-        () => guardedFetch("https://example.com/feed.xml"),
+        () =>
+          guardedFetch("https://example.com/feed.xml", {
+            resolveDns: resolver(PUBLIC_A),
+          }),
         "Blocked URL",
         "a redirect straight at the metadata address",
       );
@@ -1027,7 +1058,10 @@ Deno.test("a redirect to a private network is refused, even mid-chain", async ()
         : new Response("?", { status: 200 }),
     async () => {
       await assertRejects(
-        () => guardedFetch("https://hop1.example/"),
+        () =>
+          guardedFetch("https://hop1.example/", {
+            resolveDns: resolver(PUBLIC_A),
+          }),
         "private",
         "a redirect arriving one hop into the chain",
       );
@@ -1035,7 +1069,7 @@ Deno.test("a redirect to a private network is refused, even mid-chain", async ()
   );
 });
 
-Deno.test("a redirect to credentials or a non-http scheme is refused", async () => {
+test("a redirect to credentials or a non-http scheme is refused", async () => {
   await withStubbedFetch(
     () =>
       new Response("", {
@@ -1044,7 +1078,10 @@ Deno.test("a redirect to credentials or a non-http scheme is refused", async () 
       }),
     async () => {
       await assertRejects(
-        () => guardedFetch("https://example.com/"),
+        () =>
+          guardedFetch("https://example.com/", {
+            resolveDns: resolver(PUBLIC_A),
+          }),
         "credentials",
         "a redirect carrying userinfo",
       );
@@ -1058,7 +1095,10 @@ Deno.test("a redirect to credentials or a non-http scheme is refused", async () 
       }),
     async () => {
       await assertRejects(
-        () => guardedFetch("https://example.com/"),
+        () =>
+          guardedFetch("https://example.com/", {
+            resolveDns: resolver(PUBLIC_A),
+          }),
         "Blocked URL",
         "a redirect to a non-http scheme",
       );
@@ -1066,7 +1106,7 @@ Deno.test("a redirect to credentials or a non-http scheme is refused", async () 
   );
 });
 
-Deno.test("a relative redirect is resolved against the redirecting URL", async () => {
+test("a relative redirect is resolved against the redirecting URL", async () => {
   await withStubbedFetch(
     (url) =>
       url === "https://example.com/posts"
@@ -1076,13 +1116,15 @@ Deno.test("a relative redirect is resolved against the redirecting URL", async (
         })
         : new Response("<feed/>", { status: 200 }),
     async () => {
-      const res = await guardedFetch("https://example.com/posts");
+      const res = await guardedFetch("https://example.com/posts", {
+        resolveDns: resolver(PUBLIC_A),
+      });
       assertEqual(res.status, 200, "status after following /feed.xml");
     },
   );
 });
 
-Deno.test("a redirect loop is stopped by the hop budget", async () => {
+test("a redirect loop is stopped by the hop budget", async () => {
   await withStubbedFetch(
     () =>
       new Response("", {
@@ -1091,7 +1133,10 @@ Deno.test("a redirect loop is stopped by the hop budget", async () => {
       }),
     async () => {
       await assertRejects(
-        () => guardedFetch("https://loop.example/start"),
+        () =>
+          guardedFetch("https://loop.example/start", {
+            resolveDns: resolver(PUBLIC_A),
+          }),
         "Too many redirects",
         "an endless redirect loop",
       );
@@ -1099,11 +1144,13 @@ Deno.test("a redirect loop is stopped by the hop budget", async () => {
   );
 });
 
-Deno.test("a redirect without a Location header is returned as the final response", async () => {
+test("a redirect without a Location header is returned as the final response", async () => {
   await withStubbedFetch(
     () => new Response("", { status: 301 }),
     async () => {
-      const res = await guardedFetch("https://example.com/feed.xml");
+      const res = await guardedFetch("https://example.com/feed.xml", {
+        resolveDns: resolver(PUBLIC_A),
+      });
       assertEqual(res.status, 301, "the bare 301 handed to the caller");
     },
   );
@@ -1111,7 +1158,7 @@ Deno.test("a redirect without a Location header is returned as the final respons
 
 // --- readCappedText ---------------------------------------------------------------------------------------
 
-Deno.test("a body under the budget is returned as text", async () => {
+test("a body under the budget is returned as text", async () => {
   assertEqual(
     await readCappedText(new Response("hello article"), 1024),
     "hello article",
@@ -1119,7 +1166,7 @@ Deno.test("a body under the budget is returned as text", async () => {
   );
 });
 
-Deno.test("a body over the budget is refused, not buffered", async () => {
+test("a body over the budget is refused, not buffered", async () => {
   await assertRejects(
     () => readCappedText(new Response("x".repeat(4096)), 1024),
     "exceeds the 1024-byte budget",
@@ -1127,7 +1174,7 @@ Deno.test("a body over the budget is refused, not buffered", async () => {
   );
 });
 
-Deno.test("a decompression bomb is refused by the same budget", async () => {
+test("a decompression bomb is refused by the same budget", async () => {
   // The cached-article path (content.ts) hands a DecompressionStream to readCappedStream, so the budget has
   // to hold on the DECOMPRESSED bytes: 8 KiB of zeroes gzips to a few dozen bytes (full-rss-sc4).
   const gzipped = await new Response(

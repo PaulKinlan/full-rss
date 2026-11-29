@@ -49,7 +49,7 @@ _ENV_FAST=${FAST_GATE_RUNNER-}
 # shellcheck disable=SC1090
 [ -f "$CONF" ] && . "$CONF"
 [ -n "$_ENV_FAST" ] && FAST_GATE_RUNNER=$_ENV_FAST
-FAST_GATE_RUNNER=${FAST_GATE_RUNNER:-deno test}
+FAST_GATE_RUNNER=${FAST_GATE_RUNNER:-npx vitest run}
 JOBS=${FAST_GATE_JOBS:-4}
 
 LIST=0; BASE="${FAST_GATE_BASE:-}"; EXPLICIT=()
@@ -77,10 +77,13 @@ if [ "${#EXPLICIT[@]}" -eq 0 ]; then
   # staged it is invisible to both it and `$MB..HEAD` — measured 2026-10-12 while writing this file's own
   # suite: `git add -A` followed by the gate printed "no suites affected by 0 changed file(s)" and exited 0,
   # a green gate that had selected nothing, which is fleet-1n0z's false-green case with a trivial trigger.
-  mapfile -t CHANGED < <( { git -C "$ROOT" diff --name-only "$MB"..HEAD
-                            git -C "$ROOT" diff --name-only HEAD
-                            git -C "$ROOT" ls-files --others --exclude-standard; } 2>/dev/null \
-                          | sed '/^$/d' | sort -u )
+  CHANGED=()
+  while IFS= read -r _line; do
+    CHANGED+=("$_line")
+  done < <( { git -C "$ROOT" diff --name-only "$MB"..HEAD
+              git -C "$ROOT" diff --name-only HEAD
+              git -C "$ROOT" ls-files --others --exclude-standard; } 2>/dev/null \
+            | sed '/^$/d' | sort -u )
 else
   CHANGED=("${EXPLICIT[@]}")
 fi
@@ -136,7 +139,11 @@ if [ "${#UNMAPPED[@]}" -gt 0 ]; then
   exit 1
 fi
 
-mapfile -t SELECTED < <(printf '%s\n' ${SELECTED[@]+"${SELECTED[@]}"} | sed '/^$/d' | sort -u)
+_SEL_RAW=("${SELECTED[@]+"${SELECTED[@]}"}")
+SELECTED=()
+while IFS= read -r _line; do
+  SELECTED+=("$_line")
+done < <(printf '%s\n' ${_SEL_RAW[@]+"${_SEL_RAW[@]}"} | sed '/^$/d' | sort -u)
 
 if [ "${#SELECTED[@]}" -eq 0 ]; then
   echo "fast-gate: no suites affected by ${#CHANGED[@]} changed file(s) (${EXEMPT_COUNT} exempt)"
@@ -161,12 +168,18 @@ fi
 
 printf 'fast-gate: running: %s\n' "${SELECTED[@]}"
 
-# A suite that RAN NOTHING is not a green suite. `deno test <file>` exits 0 for a file that contains no test
-# cases, and it exits 0 for a shell script it cannot execute at all - which is how this gate reported
+# A suite that RAN NOTHING is not a green suite. A test runner handed a file with no test cases (or a shell
+# script it cannot execute) can exit 0 without proving anything — which is how this gate once reported
 # "passed: tools/fast-gate.test.sh" while never running it (full-rss-q9q, and full-rss-514 for what the suite
 # found when finally run by hand). Two rules follow: a .sh suite is executed with bash, and any suite whose
-# log shows the runner's all-zero summary fails, whatever the exit code said.
+# log shows an all-zero or empty test summary fails, whatever the exit code said.
 ran_no_tests() {
+  if grep -qE 'No test (files|suite) found' "$1" 2>/dev/null; then
+    return 0
+  fi
+  if grep -qE 'Tests[[:space:]]+0 passed' "$1" 2>/dev/null; then
+    return 0
+  fi
   grep -qE '[0-9]+ passed \| [0-9]+ failed' "$1" 2>/dev/null &&
     ! grep -qE '[1-9][0-9]* (passed|failed|ignored)' "$1" 2>/dev/null
 }
@@ -180,7 +193,15 @@ for s in "${SELECTED[@]}"; do
     ( cd "$ROOT" && $FAST_GATE_RUNNER "$s" >"$TMP/$key.log" 2>&1; echo $? >"$TMP/$key.rc" ) &
   fi
   n=$((n + 1))
-  if [ "$n" -ge "$JOBS" ]; then wait -n; n=$((n - 1)); fi
+  if [ "$n" -ge "$JOBS" ]; then
+    if [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 3 ]; }; then
+      wait -n
+      n=$((n - 1))
+    else
+      wait
+      n=0
+    fi
+  fi
 done
 wait
 

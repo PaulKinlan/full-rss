@@ -15,9 +15,9 @@
   log-sanitize.ts (`sanitizeForLog`), which is imported directly by the modules that log (full-rss-had). Nothing
   here re-exports it - a re-export would make this file look like the owner again and quietly undo the split.
 
-  Importing this module needs no permission and touches no network: the DNS layer runs only when the process
-  actually holds net permission (netPermissionGranted below), which is also what keeps the unit suites
-  network-free under `deno test --allow-env`.
+  Importing this module touches no network: hostname DNS validation runs via Cloudflare DNS-over-HTTPS
+  (`https://cloudflare-dns.com/dns-query`), and unit suites stay network-free by passing an explicit
+  `resolveDns` stub or stubbing `globalThis.fetch`.
 */
 
 /** Thrown when a URL is parseable but points somewhere this service must not fetch. */
@@ -218,63 +218,17 @@ const isBlockedName = (host: string): boolean =>
 // require every answer to be fetchable. Two honest limits, by design:
 //   * the resolve and the fetch are two lookups, so a server that answers the second query differently
 //     (DNS rebinding) still gets a window - closing that needs pinning the connection to the checked IP,
-//     which this runtime's fetch cannot express;
-//   * without net permission the DNS layer is skipped (the process cannot fetch anyway); with net
-//     permission a missing resolver fails closed rather than allowing unchecked hostnames.
+//     which the Workers `fetch` API cannot express;
+//   * a missing or failing DNS transport fails closed rather than allowing unchecked hostnames.
 
 export type ResolveDns = (hostname: string) => Promise<string[]>;
 
-type DenoRuntime = {
-  permissions?: {
-    querySync?: (descriptor: { name: "net" }) => { state: string };
-  };
-  resolveDns?: (hostname: string, type: "A" | "AAAA") => Promise<string[]>;
-  errors?: {
-    NotFound?: new (...args: unknown[]) => Error;
-  };
-};
-
-const getDeno = (): DenoRuntime | undefined =>
-  (globalThis as { Deno?: DenoRuntime }).Deno;
-
-const netPermissionGranted = (): boolean => {
-  const deno = getDeno();
-  if (deno == null) return true; // Cloudflare Workers / non-Deno runtimes have no permission gate
-  try {
-    return deno.permissions?.querySync?.({ name: "net" }).state === "granted";
-  } catch {
-    return true; // no permissions API in this runtime: assume egress is possible
-  }
-};
-
 /**
- * Report whether a DNS lookup error means NODATA (no records of that address family) rather than a failed
- * lookup. Deno reports NODATA as a `NotFound` rejection (`ipv4.google.com` answers AAAA with NotFound and
- * `ipv6.google.com` answers A with NotFound). Node.js and Cloudflare Workers' `node:dns/promises` (over
- * Cloudflare DNS 1.1.1.1 DoH) report NODATA with error code `ENODATA` (or `NODATA`). Any other error
- * (SERVFAIL, timeout, refused) is treated as a failed lookup so partial failures still fail closed
- * (full-rss-2h8).
- */
-const isNoRecords = (e: unknown): boolean => {
-  const deno = getDeno();
-  if (deno?.errors?.NotFound != null && e instanceof deno.errors.NotFound) {
-    return true;
-  }
-  if (typeof e === "object" && e !== null) {
-    const err = e as { name?: unknown; code?: unknown };
-    if (err.name === "NotFound") return true;
-    if (err.code === "ENODATA" || err.code === "NODATA") return true;
-  }
-  return false;
-};
-
-/**
- * One settled lookup's answers. A rejection that is not NODATA is a lookup that DID NOT HAPPEN, and
- * throwing here is the whole point of full-rss-2h8: merging only the fulfilled halves let an attacker keep
- * a private IPv4 answer out of the check by making the A query fail (SERVFAIL, timeout, rate limit) while a
- * public AAAA answer carried the URL through, and `getaddrinfo` at fetch time could still pick the private
- * IPv4. THREAT_MODEL.md already states the rule - "a resolver error refuses the URL" - and this is where it
- * was not being kept.
+ * One settled lookup's answers. A rejection is a lookup that DID NOT HAPPEN, and throwing here is the whole
+ * point of full-rss-2h8: merging only the fulfilled halves let an attacker keep a private IPv4 answer out of
+ * the check by making the A query fail (SERVFAIL, timeout, rate limit) while a public AAAA answer carried the
+ * URL through, and resolution at fetch time could still pick the private IPv4. THREAT_MODEL.md already states
+ * the rule - "a resolver error refuses the URL" - and this is where it is enforced.
  */
 const answersOf = (
   result: PromiseSettledResult<string[]>,
@@ -282,7 +236,6 @@ const answersOf = (
   type: "A" | "AAAA",
 ): string[] => {
   if (result.status === "fulfilled") return result.value;
-  if (isNoRecords(result.reason)) return [];
   if (result.reason instanceof BlockedUrlError) throw result.reason;
   throw new Error(
     `${hostname} ${type} lookup failed (${
@@ -293,7 +246,7 @@ const answersOf = (
   );
 };
 
-/** Cloudflare DNS-over-HTTPS JSON endpoint used in Cloudflare Workers (where Deno.resolveDns is absent). */
+/** Cloudflare DNS-over-HTTPS JSON endpoint used for hostname validation. */
 const DOH_ENDPOINT = "https://cloudflare-dns.com/dns-query";
 /** Maximum bytes accepted from a single DoH JSON response. */
 const MAX_DOH_BYTES = 64 * 1024;
@@ -306,16 +259,11 @@ type DohResponse = {
   Answer?: Array<{ type?: unknown; data?: unknown }>;
 };
 
-const defaultDnsAvailable = (): boolean => {
-  const deno = getDeno();
-  if (deno != null) {
-    return typeof deno.resolveDns === "function";
-  }
-  return typeof globalThis.fetch === "function";
-};
+const defaultDnsAvailable = (): boolean =>
+  typeof globalThis.fetch === "function";
 
 /**
- * Resolve A or AAAA records via Cloudflare DNS-over-HTTPS JSON API (RFC 8427) in Cloudflare Workers.
+ * Resolve A or AAAA records via Cloudflare DNS-over-HTTPS JSON API (RFC 8427).
  *
  * Why direct DoH instead of `node:dns/promises`: workerd's `node:dns/promises` returns CNAME target names
  * (`type: 5`) mixed into `resolve4()`/`resolve6()` results (e.g. `paul.kinlan.me` returns `["alias.zeit.co.",
@@ -375,28 +323,16 @@ const resolveViaDoh = async (
   return ips;
 };
 
-const resolveRecord = (
-  hostname: string,
-  type: "A" | "AAAA",
-  signal?: AbortSignal,
-): Promise<string[]> => {
-  const deno = getDeno();
-  if (deno != null) {
-    return deno.resolveDns!(hostname, type);
-  }
-  return resolveViaDoh(hostname, type, signal);
-};
-
 const resolveForValidation = async (
   hostname: string,
   signal?: AbortSignal,
 ): Promise<string[]> => {
-  // Both record types, because a host may hold only one of them. "No records of this type" arrives as a
-  // rejection in Deno (see isNoRecords) or an empty list in DoH (Status 0 with no matching Answer) and
-  // contributes nothing; any other rejection refuses the URL.
+  // Both record types, because a host may hold only one of them. "No records of this type" (NODATA) arrives
+  // as an empty list in DoH (`Status: 0` with no matching Answer) and contributes nothing; any error or
+  // non-zero RCODE refuses the URL.
   const [a, aaaa] = await Promise.allSettled([
-    resolveRecord(hostname, "A", signal),
-    resolveRecord(hostname, "AAAA", signal),
+    resolveViaDoh(hostname, "A", signal),
+    resolveViaDoh(hostname, "AAAA", signal),
   ]);
   return [
     ...answersOf(a, hostname, "A"),
@@ -596,7 +532,7 @@ const refuseUnverifiableSelfLiteral = (
  * known; a hostname is deliberately NOT judged by what it resolves to (full-rss-og0).
  *
  * Why the answers are not compared against a TARGET's answers. An address is not an identity behind a shared
- * front: services hosted behind one CDN or reverse proxy (Cloudflare, Deno Deploy's edge, Vercel) share public
+ * front: services hosted behind one CDN or reverse proxy (Cloudflare, Fastly, Vercel) share public
  * addresses with thousands of unrelated sites, so "unrelated.example resolves to our address" proved nothing
  * and refused every ordinary feed on that shared edge - a far worse failure than the hole it closed
  * (full-rss-og0). Only an IP LITERAL is compared, which is a statement about the target's spelling rather than
@@ -607,9 +543,7 @@ export const resolveSelfAddresses = async (
   resolveDns?: ResolveDns,
 ): Promise<string[] | null> => {
   const resolver = resolveDns ??
-    (netPermissionGranted() && defaultDnsAvailable()
-      ? resolveForValidation
-      : undefined);
+    (defaultDnsAvailable() ? resolveForValidation : undefined);
   const addresses: string[] = [];
   let complete = true;
   for (const origin of origins) {
@@ -751,9 +685,7 @@ export const parseFetchableUrl = async (
     return url;
   }
 
-  // No net permission means fetch itself is impossible (and keeps offline tests network-free). If egress
-  // is available, a missing DNS API must not silently bypass the private-address check.
-  if (!netPermissionGranted()) return url;
+  // Fail closed if the default DNS transport is unavailable rather than allowing unchecked hostnames.
   if (!defaultDnsAvailable()) {
     throw new BlockedUrlError(`${address} cannot be validated without DNS`);
   }

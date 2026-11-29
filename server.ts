@@ -1,12 +1,13 @@
 /*
   server.ts - the HTTP side: validate ?url=, fetch the feed document, parse it, hand the parsed feed to
-  feed.ts, and turn every outcome into a response. `serve()` owns the socket and opens the KV handle, so
-  importing this module binds nothing; main.ts is the thin file Deno Deploy runs (full-rss-11b).
+  feed.ts, and turn every outcome into a response. Importing this module binds nothing and performs no I/O;
+  worker.ts is the thin Cloudflare Workers entrypoint that wires KV, Cache API, and waitUntil (full-rss-11b).
 
-  We never cache the feed, we want any RSS reader to always get the latest feed. (TODO: maybe introduce some
-  basic caching for the feed itself)
+  Expanded RSS responses are cached in Cloudflare's Cache API (`caches.default`) for 60s when
+  FULL_RSS_SELF_HOSTS is configured and a custom domain/route is attached.
 */
 
+import process from "node:process";
 import { parseFeed } from "@mikaelporttila/rss";
 import { index } from "./templates/index.ts";
 import {
@@ -14,7 +15,6 @@ import {
   type ArticleCache,
   computePolicyKey,
   type FetchContentOptions,
-  openKv,
   sha256Hex,
 } from "./content.ts";
 import { exportFeed, processFeed } from "./feed.ts";
@@ -58,14 +58,6 @@ export type HandleRequestOptions = {
   /** Emit structured JSON logs for Cloudflare Workers Observability. */
   structuredLogs?: boolean;
 };
-
-type DenoServerRuntime = {
-  env?: { get(key: string): string | undefined };
-  serve?: (handler: (req: Request) => Promise<Response>) => unknown;
-};
-
-const getDeno = (): DenoServerRuntime | undefined =>
-  (globalThis as { Deno?: DenoServerRuntime }).Deno;
 
 // Where this service names ITSELF. `req.url` cannot do it: it is built from the client's `Host` header (and an
 // absolute-form request line overrides it), so a client sending `Host: attacker.example` made the
@@ -132,7 +124,7 @@ const logError = (
 const selfOriginsFromConfig = (explicitRaw?: string): string[] => {
   const raw = explicitRaw !== undefined
     ? explicitRaw
-    : (getDeno()?.env?.get(SELF_HOSTS_ENV) ?? null);
+    : (process.env[SELF_HOSTS_ENV] ?? null);
   if (raw === configuredRaw) return configuredOrigins;
   const parsed = parseSelfHosts(raw ?? undefined);
   configuredRaw = raw;
@@ -141,10 +133,9 @@ const selfOriginsFromConfig = (explicitRaw?: string): string[] => {
 };
 
 /**
- * Parse the configured self hosts now, and throw if they are malformed. `serve()` calls this BEFORE the
- * socket is bound, so a typo stops the process from starting: the alternative is a deployment that looks
- * healthy, answers the home page, and then fails every feed expansion with a 500 on the first request
- * (full-rss-7mo). The per-request path parses defensively too, which is what the suites exercise.
+ * Parse the configured self hosts now, and throw if they are malformed. `worker.ts` calls this before
+ * handling any request so a typo fails loudly rather than silently falling back to the client's Host header
+ * (full-rss-7mo / full-rss-4rs).
  */
 export const validateSelfHostsConfig = (explicitRaw?: string): string[] =>
   selfOriginsFromConfig(explicitRaw);
@@ -486,20 +477,4 @@ export const handleRequest = async (
     clearTimeout(timer);
     controller.signal.removeEventListener("abort", onAbort!);
   }
-};
-
-export const serve = async (): Promise<void> => {
-  // Fail here, not on the first request: a malformed FULL_RSS_SELF_HOSTS is a deployment error, and a
-  // process that starts and then refuses every expansion is worse than one that refuses to start
-  // (full-rss-7mo).
-  validateSelfHostsConfig();
-  // Open the KV handle at boot and only at boot: an unavailable KV must fail here, loudly, instead of
-  // failing per article inside processFeed's error handling (which would silently degrade every feed to
-  // summaries only).
-  await openKv();
-  const denoServe = getDeno()?.serve;
-  if (typeof denoServe !== "function") {
-    throw new Error("Deno.serve is unavailable in this runtime");
-  }
-  denoServe((req) => handleRequest(req));
 };

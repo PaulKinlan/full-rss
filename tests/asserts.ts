@@ -1,8 +1,7 @@
-// tests/asserts.ts — the fast tier's assertions.
+// tests/asserts.ts — zero-dependency assertion helpers shared by the unit and integration suites.
 //
-// Deliberately a local helper rather than `jsr:@std/assert`: the fast tier must run with nothing but this
-// checkout and the pinned toolchain, and a gate that has to download is a gate that fails offline.
-// Same reason there is no fixtures directory — each suite builds its own input string.
+// Deliberately self-contained so the fast tier runs offline with nothing but this checkout and the installed
+// packages. Each suite builds its own inline input strings.
 
 export function assert(condition: unknown, what: string): void {
   if (!condition) throw new Error(`expected ${what}`);

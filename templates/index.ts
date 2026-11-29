@@ -4,7 +4,7 @@
 // through (full-rss-2n6).
 //
 // Streamed via standard Web Streams (`ReadableStream<Uint8Array>`) with zero template-engine dependencies so
-// the template runs identically on Cloudflare Workers and Deno while preserving the ReadableStream contract.
+// the template runs natively on Cloudflare Workers while preserving the ReadableStream contract.
 const HTML_ESCAPES: Record<string, string> = {
   "&": "&amp;",
   "<": "&lt;",

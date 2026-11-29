@@ -9,7 +9,8 @@
     "cf-typegen": "wrangler types",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:deno": "deno test --allow-env tests"
+    "test:unit": "vitest run --project unit",
+    "test:worker": "vitest run --project worker"
   },
   "dependencies": {
     "@feed/feed": "npm:@jsr/feed__feed@1.3.0",

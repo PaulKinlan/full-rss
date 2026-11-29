@@ -4,6 +4,7 @@
 // tests pin the parts of that contract a reader depends on (channel title/description/link, and per-item
 // title, link, guid, date and escaped full content) for both input dialects the README claims: RSS 2.0 and
 // Atom. The fixtures are inline strings — no network, no files, no shared state.
+import { test } from "vitest";
 import {
   assert,
   assertEqual,
@@ -161,7 +162,7 @@ const RSS_WITH_UNSAFE_CONTENT = `<?xml version="1.0" encoding="UTF-8"?>
   </channel>
 </rss>`;
 
-Deno.test("exportFeed sanitizes feed-supplied content:encoded and description", async () => {
+test("exportFeed sanitizes feed-supplied content:encoded and description", async () => {
   const xml = exportFeed(await parseFeed(RSS_WITH_UNSAFE_CONTENT));
   // The safe markup survives (escaped, as every item body is). Images do not: the default allowlist has
   // no <img>, which matches the expanded-article path (content.ts's markdown rules drop images too).
@@ -192,7 +193,7 @@ const RSS_WITH_UNSAFE_CHANNEL = `<?xml version="1.0" encoding="UTF-8"?>
   </channel>
 </rss>`;
 
-Deno.test("exportFeed sanitizes the channel description, not just each item's", async () => {
+test("exportFeed sanitizes the channel description, not just each item's", async () => {
   const xml = exportFeed(await parseFeed(RSS_WITH_UNSAFE_CHANNEL));
   // Safe markup survives (escaped, like every other body this module emits).
   assertIncludes(xml, "&lt;p&gt;Blurb&lt;/p&gt;");
@@ -223,7 +224,7 @@ Deno.test("exportFeed sanitizes the channel description, not just each item's", 
   @feed/feed.
 */
 const XML_1_0_FORBIDDEN =
-  // deno-lint-ignore no-control-regex -- the pattern's job is to name the forbidden characters
+  // Deliberately names the forbidden control characters of XML 1.0's Char production.
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDFFF]/u;
 
 const ATOM_WITH_LONE_SURROGATE = `<?xml version="1.0" encoding="utf-8"?>
@@ -264,7 +265,7 @@ const RSS_WITH_XML_ILLEGAL_CHARACTERS = `<?xml version="1.0" encoding="UTF-8"?>
   </channel>
 </rss>`;
 
-Deno.test("exportFeed strips the characters XML 1.0 forbids from every field it emits", async () => {
+test("exportFeed strips the characters XML 1.0 forbids from every field it emits", async () => {
   const xml = exportFeed(await parseFeed(RSS_WITH_XML_ILLEGAL_CHARACTERS));
 
   const survivors = [...xml].filter((char) => XML_1_0_FORBIDDEN.test(char));
@@ -286,7 +287,7 @@ Deno.test("exportFeed strips the characters XML 1.0 forbids from every field it 
   assert(itemCount(xml) === 1, `exactly one <item>, got ${itemCount(xml)}`);
 });
 
-Deno.test("exportFeed removes an unpaired surrogate and leaves a valid astral character alone", async () => {
+test("exportFeed removes an unpaired surrogate and leaves a valid astral character alone", async () => {
   // &#xD800; is a lone surrogate: it cannot be encoded as UTF-8, so it cannot be in the document either. A
   // valid astral character (here an emoji) is ONE code point to a `u` regex, so the same surrogate range
   // must not touch it - otherwise the strip would quietly delete every emoji in a feed.
@@ -300,7 +301,7 @@ Deno.test("exportFeed removes an unpaired surrogate and leaves a valid astral ch
   );
 });
 
-Deno.test("exportFeed emits RSS 2.0 channel metadata from an RSS 2.0 feed", async () => {
+test("exportFeed emits RSS 2.0 channel metadata from an RSS 2.0 feed", async () => {
   const xml = exportFeed(await parseFeed(RSS));
   // The pin is the declaration a reader depends on - that this is an RSS 2.0 document - not the root
   // element's attribute layout: @feed/feed 1.3.0 lays the xmlns declarations across lines (and adds
@@ -311,7 +312,7 @@ Deno.test("exportFeed emits RSS 2.0 channel metadata from an RSS 2.0 feed", asyn
   assertIncludes(xml, "<link>https://example.com/</link>");
 });
 
-Deno.test("exportFeed carries an RSS item's title, link, guid, date and full content", async () => {
+test("exportFeed carries an RSS item's title, link, guid, date and full content", async () => {
   const xml = exportFeed(await parseFeed(RSS));
   assertIncludes(xml, "<title>First Post</title>");
   assertIncludes(xml, "<link>https://example.com/first</link>");
@@ -323,14 +324,14 @@ Deno.test("exportFeed carries an RSS item's title, link, guid, date and full con
   assertExcludes(xml, "<p>Full body</p>");
 });
 
-Deno.test("exportFeed skips an entry that has no title rather than emitting an empty item", async () => {
+test("exportFeed skips an entry that has no title rather than emitting an empty item", async () => {
   const xml = exportFeed(await parseFeed(RSS_WITH_UNTITLED_ITEM));
   assertIncludes(xml, "<title>Has Title</title>");
   assertExcludes(xml, "no-title");
   assert(itemCount(xml) === 1, `exactly one <item>, got ${itemCount(xml)}`);
 });
 
-Deno.test("exportFeed converts an Atom feed into RSS 2.0", async () => {
+test("exportFeed converts an Atom feed into RSS 2.0", async () => {
   const xml = exportFeed(await parseFeed(ATOM));
   // Same pin as above: the RSS 2.0 declaration, not the root element's attribute layout (full-rss-vek).
   assertIncludes(xml, '<rss version="2.0"');
@@ -342,7 +343,7 @@ Deno.test("exportFeed converts an Atom feed into RSS 2.0", async () => {
   assert(itemCount(xml) === 1, `exactly one <item>, got ${itemCount(xml)}`);
 });
 
-Deno.test("exportFeed is deterministic apart from lastBuildDate", async () => {
+test("exportFeed is deterministic apart from lastBuildDate", async () => {
   const strip = (xml: string) =>
     xml.replace(/<lastBuildDate>[^<]*<\/lastBuildDate>/g, "");
   const first = exportFeed(await parseFeed(RSS));
@@ -359,7 +360,7 @@ Deno.test("exportFeed is deterministic apart from lastBuildDate", async () => {
   These tests are the contract for that: the elements are present, they are escaped, they belong to the right
   item, and an item that has neither is untouched.
 */
-Deno.test("exportFeed carries an RSS item's author and categories", async () => {
+test("exportFeed carries an RSS item's author and categories", async () => {
   const xml = exportFeed(await parseFeed(RSS_WITH_ITEM_METADATA));
   // An RSS 2.0 feed round-trips: the parser hands the author line back as a name, and it goes out unchanged.
   assertIncludes(xml, "<author>ada@example.com (Ada Lovelace)</author>");
@@ -369,7 +370,7 @@ Deno.test("exportFeed carries an RSS item's author and categories", async () => 
   assertIncludes(xml, "</rss>");
 });
 
-Deno.test("exportFeed writes an item's author into that item, and leaves the next one alone", async () => {
+test("exportFeed writes an item's author into that item, and leaves the next one alone", async () => {
   const xml = exportFeed(await parseFeed(RSS_WITH_ITEM_METADATA));
   const authored = xml.slice(
     xml.indexOf("<title>Authored</title>"),
@@ -383,7 +384,7 @@ Deno.test("exportFeed writes an item's author into that item, and leaves the nex
   assertExcludes(anonymous, "<category>");
 });
 
-Deno.test("exportFeed writes an Atom author as 'email (Name)' and escapes what the feed sent", async () => {
+test("exportFeed writes an Atom author as 'email (Name)' and escapes what the feed sent", async () => {
   const xml = exportFeed(await parseFeed(ATOM_WITH_AUTHOR));
   assertIncludes(
     xml,
@@ -394,13 +395,13 @@ Deno.test("exportFeed writes an Atom author as 'email (Name)' and escapes what t
   assertIncludes(xml, "<category>computing</category>");
 });
 
-Deno.test("exportFeed carries a name-only author rather than dropping it", async () => {
+test("exportFeed carries a name-only author rather than dropping it", async () => {
   // Atom authors commonly have a name and no email; <author> is the only element RSS 2.0 offers for it here.
   const xml = exportFeed(await parseFeed(ATOM_WITH_AUTHOR));
   assertIncludes(xml, "<author>Name Only</author>");
 });
 
-Deno.test("exportFeed drops feed item links and guids whose scheme a consumer can act on", async () => {
+test("exportFeed drops feed item links and guids whose scheme a consumer can act on", async () => {
   const xml = exportFeed(await parseFeed(RSS_WITH_HOSTILE_LINKS));
   // No executable scheme survives anywhere in the document, in any spelling.
   const lower = xml.toLowerCase();
@@ -413,7 +414,7 @@ Deno.test("exportFeed drops feed item links and guids whose scheme a consumer ca
   }
 });
 
-Deno.test("exportFeed keeps a hostile item's inert identifier and http(s) link", async () => {
+test("exportFeed keeps a hostile item's inert identifier and http(s) link", async () => {
   const xml = exportFeed(await parseFeed(RSS_WITH_HOSTILE_LINKS));
   // An https guid is an identifier AND a link: kept.
   assertIncludes(xml, "<guid>https://example.com/real-guid</guid>");
@@ -421,14 +422,14 @@ Deno.test("exportFeed keeps a hostile item's inert identifier and http(s) link",
   assertIncludes(xml, "<guid>tag:example.com,2025:data</guid>");
 });
 
-Deno.test("exportFeed drops a channel link whose scheme a consumer can act on", async () => {
+test("exportFeed drops a channel link whose scheme a consumer can act on", async () => {
   // The channel <link> is publisher-controlled too; the fixture's is javascript:alert(1).
   const xml = exportFeed(await parseFeed(RSS_WITH_HOSTILE_LINKS));
   assertIncludes(xml, "<title>Hostile Links</title>", "the channel survives");
   assertExcludes(xml.toLowerCase(), "javascript:");
 });
 
-Deno.test("exportFeed emits no author or category element when an entry has neither", async () => {
+test("exportFeed emits no author or category element when an entry has neither", async () => {
   const xml = exportFeed(await parseFeed(ATOM));
   assertExcludes(xml, "<author>");
   assertExcludes(xml, "<category>");
@@ -458,7 +459,7 @@ ${items}
 </rss>`;
 };
 
-Deno.test("exportFeed truncates a feed to its first 200 items", async () => {
+test("exportFeed truncates a feed to its first 200 items", async () => {
   const xml = exportFeed(await parseFeed(rssWithTitledItems(205)));
   assertEqual(
     itemCount(xml),
@@ -477,7 +478,7 @@ Deno.test("exportFeed truncates a feed to its first 200 items", async () => {
   );
 });
 
-Deno.test("exportFeed's item bound counts emitted items, not entries scanned", async () => {
+test("exportFeed's item bound counts emitted items, not entries scanned", async () => {
   // 210 untitled entries are skipped before any sanitize/build work, so they spend none of the budget:
   // the 5 titled entries after them all still emit.
   const untitled = Array.from(
@@ -532,7 +533,7 @@ const RSS_LINKING_TO_SELF = `<?xml version="1.0" encoding="UTF-8"?>
   </channel>
 </rss>`;
 
-Deno.test("processFeed refuses an item that links back at this service, and keeps the item", async () => {
+test("processFeed refuses an item that links back at this service, and keeps the item", async () => {
   const originalFetch = globalThis.fetch;
   const originalError = console.error;
   const lines: string[] = [];
@@ -584,10 +585,9 @@ Deno.test("processFeed refuses an item that links back at this service, and keep
   followed came back unexpanded, having cost ten outbound fetches and conversions for nothing.
 
   What is observed here is which entries the expansion loop ATTEMPTED, because that attempt is the budget:
-  the gate runs with `--allow-env` only, exactly as tests/integration/server.test.ts documents, so every
-  attempt ends in the loop's error path (no KV handle without `--unstable-kv`, and no network permission),
-  and processFeed logs the URL it failed on. The assertion holds in either world - with KV and network an
-  attempt would succeed instead of logging - but the gate world is the one where nothing is spent.
+  passing an offline DNS stub with no article cache store causes every attempt to land in the loop's error
+  path cleanly without touching the network, and processFeed logs each URL it attempted. The assertion holds
+  in either world - with KV and network an attempt would succeed instead of logging - and stays 100% offline.
 */
 const RSS_LEADING_UNTITLED = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
@@ -612,12 +612,14 @@ ${
   </channel>
 </rss>`;
 
-Deno.test("processFeed spends its expansion budget only on entries the export can emit", async () => {
+test("processFeed spends its expansion budget only on entries the export can emit", async () => {
   const originalError = console.error;
   const lines: string[] = [];
   console.error = (...parts) => lines.push(parts.join(" "));
   try {
-    await processFeed(await parseFeed(RSS_LEADING_UNTITLED));
+    await processFeed(await parseFeed(RSS_LEADING_UNTITLED), undefined, {
+      resolveDns: () => Promise.resolve(["93.184.216.34"]),
+    });
 
     const attempted = lines
       .filter((line) => line.includes("Failed to fetch content for"))
@@ -667,7 +669,7 @@ ${items}
 </rss>`;
 };
 
-Deno.test("an assembled document over the byte budget keeps the longest fitting prefix", async () => {
+test("an assembled document over the byte budget keeps the longest fitting prefix", async () => {
   // Twelve ~1MB-item titles build well over MAX_DOCUMENT_BYTES, so the export must truncate: the kept items
   // are the head of the feed (RSS is newest-first, so that is the prefix a reader wants), the document is
   // under the budget measured in true UTF-8 bytes, and it is still a whole RSS document.
@@ -685,7 +687,7 @@ Deno.test("an assembled document over the byte budget keeps the longest fitting 
   assertIncludes(xml, "</rss>", "the document is still whole");
 });
 
-Deno.test("a document under the byte budget is emitted whole", async () => {
+test("a document under the byte budget is emitted whole", async () => {
   const xml = exportFeed(await parseFeed(oversizeFeed(4, 32)));
   assertEqual(itemCount(xml), 4, "every item survives a feed that fits");
   assert(
@@ -694,7 +696,7 @@ Deno.test("a document under the byte budget is emitted whole", async () => {
   );
 });
 
-Deno.test("the budget is measured in bytes, not characters", async () => {
+test("the budget is measured in bytes, not characters", async () => {
   // 4.1M two-byte characters: 8.2MB of UTF-8, over the budget, while 4.1M .length units would fit an
   // 8-million-CHARACTER budget - the discriminator between a byte measure and a character measure.
   const body = "\u00e9".repeat(4_100_000);
@@ -713,7 +715,7 @@ Deno.test("the budget is measured in bytes, not characters", async () => {
   );
 });
 
-Deno.test("a single item larger than the whole budget is dropped with the rest", async () => {
+test("a single item larger than the whole budget is dropped with the rest", async () => {
   // One 9MB item: no prefix of it fits, so the document is channel-only rather than over the budget - the
   // bound is hard, not advisory (full-rss-nb7).
   const xml = exportFeed(await parseFeed(oversizeFeed(2, 9 * 1024)));
@@ -725,7 +727,7 @@ Deno.test("a single item larger than the whole budget is dropped with the rest",
   );
 });
 
-Deno.test("a channel-only feed with an escape-amplified description stays under the budget", async () => {
+test("a channel-only feed with an escape-amplified description stays under the budget", async () => {
   // Regression (full-rss-s08): the channel cannot be dropped the way items can, and the feed-input byte cap
   // does not bound it - escapeXml turns 1.5M ampersands into a 13.5MB channel-only document, which was
   // exactly the reviewer's repro against the first version of the budget. The skeleton fields are clamped at
@@ -746,7 +748,7 @@ Deno.test("a channel-only feed with an escape-amplified description stays under 
   );
 });
 
-Deno.test("every feed-supplied channel field is clamped, with no split surrogate", async () => {
+test("every feed-supplied channel field is clamped, with no split surrogate", async () => {
   // Title, link and author fields take the same clamp as the description (full-rss-s08), and a cut never
   // splits a surrogate pair: the astral character straddling the boundary is dropped whole.
   const wide = "\u00e9".repeat(MAX_CHANNEL_FIELD_CHARS + 10);

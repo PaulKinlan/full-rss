@@ -2,12 +2,13 @@
 //
 // `convertToMarkdown` is the article transform: turndown plus a set of "drop this" rules (style, script,
 // footer, iframe, head, img, input, nav, header, and any element with role=banner/navigation) and a
-// keep-the-link-text-drop-the-href rule. `fetchContent` is the network + KV path; only its pure,
-// network-free contract (URL validation) is asserted here.
+// keep-the-link-text-drop-the-href rule. `fetchContent` is the network + KV path; everything here stays
+// offline using an injectable `ArticleCache`, an explicit `resolveDns` stub, and a stubbed `globalThis.fetch`.
 //
-// Not covered: a live Deno KV and a real network fetch, so the KV read/compression path is exercised against
-// the deployed service rather than in a unit suite. The cache READ path is covered offline through the
-// injectable `store` - the decompression budget in particular (full-rss-sc4).
+// The cache READ/WRITE path is covered offline through the injectable `store` - including the decompression
+// budget (full-rss-sc4) and per-policy cache isolation (full-rss-54i, full-rss-dtc). Live Cloudflare KV
+// integration is also covered in `tests/worker/worker.test.ts`.
+import { test, vi } from "vitest";
 import {
   assert,
   assertEqual,
@@ -15,7 +16,11 @@ import {
   assertIncludes,
   assertRejects,
 } from "../asserts.ts";
-import { convertToMarkdown, fetchContent } from "../../content.ts";
+import {
+  type ArticleCache,
+  convertToMarkdown,
+  fetchContent,
+} from "../../content.ts";
 
 const PAGE = `<!doctype html>
 <html>
@@ -29,7 +34,9 @@ const PAGE = `<!doctype html>
 </body>
 </html>`;
 
-Deno.test("convertToMarkdown prefixes the document title as a level-1 heading", () => {
+const PUBLIC_DNS = { resolveDns: () => Promise.resolve(["93.184.216.34"]) };
+
+test("convertToMarkdown prefixes the document title as a level-1 heading", () => {
   const markdown = convertToMarkdown(PAGE);
   assert(
     markdown.startsWith("# Post Title\n\n"),
@@ -39,7 +46,7 @@ Deno.test("convertToMarkdown prefixes the document title as a level-1 heading", 
   );
 });
 
-Deno.test("convertToMarkdown drops page chrome: style, script, nav, img and footer", () => {
+test("convertToMarkdown drops page chrome: style, script, nav, img and footer", () => {
   const markdown = convertToMarkdown(PAGE);
   for (
     const dropped of [
@@ -55,13 +62,13 @@ Deno.test("convertToMarkdown drops page chrome: style, script, nav, img and foot
   }
 });
 
-Deno.test("convertToMarkdown keeps link text but drops the href", () => {
+test("convertToMarkdown keeps link text but drops the href", () => {
   const markdown = convertToMarkdown(PAGE);
   assertIncludes(markdown, "Hello world.");
   assertExcludes(markdown, "https://example.com/other");
 });
 
-Deno.test("convertToMarkdown converts headings to markdown", () => {
+test("convertToMarkdown converts headings to markdown", () => {
   const markdown = convertToMarkdown(
     "<html><head><title>T</title></head><body><h1>Heading</h1></body></html>",
   );
@@ -69,7 +76,7 @@ Deno.test("convertToMarkdown converts headings to markdown", () => {
   assertExcludes(markdown, "<h1>");
 });
 
-Deno.test("a failed cache write still returns converted article without an unhandled rejection", async () => {
+test("a failed cache write still returns converted article without an unhandled rejection", async () => {
   const originalFetch = globalThis.fetch;
   const originalError = console.error;
   const errors: string[] = [];
@@ -78,12 +85,12 @@ Deno.test("a failed cache write still returns converted article without an unhan
     ((_input: string | URL | Request) =>
       Promise.resolve(new Response(PAGE))) as typeof globalThis.fetch;
   console.error = (...parts) => errors.push(parts.join(" "));
-  const store = {
-    get: () => Promise.resolve({ value: null }),
-    set: () => Promise.reject(new Error("cache write failed")),
-  } as unknown as Pick<Deno.Kv, "get" | "set">;
+  const store: ArticleCache = {
+    getBytes: () => Promise.resolve(null),
+    putBytes: () => Promise.reject(new Error("cache write failed")),
+  };
   try {
-    const html = await fetchContent(url, undefined, store);
+    const html = await fetchContent(url, undefined, store, PUBLIC_DNS);
     assertIncludes(
       html,
       "Hello world.",
@@ -105,7 +112,7 @@ Deno.test("a failed cache write still returns converted article without an unhan
   }
 });
 
-Deno.test("a cached article that decompresses past the byte cap is refused", async () => {
+test("a cached article that decompresses past the byte cap is refused", async () => {
   // content.ts caches gzip, and the read back used to be an unbounded `.text()`: a few kilobytes in KV could
   // expand to gigabytes in memory, undoing the cap the fetch itself enforces. The decompressed text is now
   // read under the same 5 MiB budget (full-rss-sc4). Fixture: 5 MiB + 1 of zeroes, which gzips to ~5 kB.
@@ -117,36 +124,38 @@ Deno.test("a cached article that decompresses past the byte cap is refused", asy
       ),
     ).arrayBuffer(),
   );
-  const store = {
-    get: () => Promise.resolve({ value: gzipped }),
-    set: () => Promise.resolve({ ok: true }),
-  } as unknown as Pick<Deno.Kv, "get" | "set">;
+  const store: ArticleCache = {
+    getBytes: () => Promise.resolve(gzipped),
+    putBytes: () => Promise.resolve(),
+  };
   await assertRejects(
-    () => fetchContent("https://example.com/huge", undefined, store),
+    () =>
+      fetchContent("https://example.com/huge", undefined, store, PUBLIC_DNS),
     `exceeds the ${CAPPED_BYTES}-byte budget`,
     "a cached article that expands past the cap",
   );
 });
 
-Deno.test("a 2xx article is converted and cached", async () => {
+test("a 2xx article is converted and cached", async () => {
   // The positive half of the pair below: the status check must not stop a normal article from reaching the
   // cache.
   const originalFetch = globalThis.fetch;
-  const writes: unknown[] = [];
+  const writes: Array<[string, Uint8Array<ArrayBuffer>, number]> = [];
   globalThis.fetch =
     (() => Promise.resolve(new Response(PAGE))) as typeof globalThis.fetch;
-  const store = {
-    get: () => Promise.resolve({ value: null }),
-    set: (key: unknown, value: unknown) => {
-      writes.push([key, value]);
-      return Promise.resolve({ ok: true });
+  const store: ArticleCache = {
+    getBytes: () => Promise.resolve(null),
+    putBytes: (key, value, ttlSeconds) => {
+      writes.push([key, value, ttlSeconds]);
+      return Promise.resolve();
     },
-  } as unknown as Pick<Deno.Kv, "get" | "set">;
+  };
   try {
     const html = await fetchContent(
       "https://example.com/post",
       undefined,
       store,
+      PUBLIC_DNS,
     );
     assertIncludes(html, "Hello world.", "the converted article");
     assertEqual(writes.length, 1, "the 2xx article is cached once");
@@ -155,7 +164,7 @@ Deno.test("a 2xx article is converted and cached", async () => {
   }
 });
 
-Deno.test("a non-2xx article response is neither converted nor cached", async () => {
+test("a non-2xx article response is neither converted nor cached", async () => {
   // A 404/500 body is an error page, not the article: converting it would cache that page as the article's
   // full content for the whole TTL, and a cached error is indistinguishable from real content to everyone
   // who asks for that URL afterwards (full-rss-qxz). The fetch fails instead, so feed.ts keeps the feed's
@@ -168,16 +177,22 @@ Deno.test("a non-2xx article response is neither converted nor cached", async ()
         status: 404,
       }),
     )) as typeof globalThis.fetch;
-  const store = {
-    get: () => Promise.resolve({ value: null }),
-    set: (key: unknown, value: unknown) => {
+  const store: ArticleCache = {
+    getBytes: () => Promise.resolve(null),
+    putBytes: (key, value) => {
       writes.push([key, value]);
-      return Promise.resolve({ ok: true });
+      return Promise.resolve();
     },
-  } as unknown as Pick<Deno.Kv, "get" | "set">;
+  };
   try {
     await assertRejects(
-      () => fetchContent("https://example.com/missing", undefined, store),
+      () =>
+        fetchContent(
+          "https://example.com/missing",
+          undefined,
+          store,
+          PUBLIC_DNS,
+        ),
       "HTTP 404",
       "a 404 article response",
     );
@@ -187,7 +202,7 @@ Deno.test("a non-2xx article response is neither converted nor cached", async ()
   }
 });
 
-Deno.test("a 304 is not an article either", async () => {
+test("a 304 is not an article either", async () => {
   // `ok` is 200-299: a 304 carries no body to convert, and caching the empty markdown would be worse than
   // failing the expansion.
   const originalFetch = globalThis.fetch;
@@ -195,13 +210,19 @@ Deno.test("a 304 is not an article either", async () => {
     Promise.resolve(
       new Response(null, { status: 304 }),
     )) as typeof globalThis.fetch;
-  const store = {
-    get: () => Promise.resolve({ value: null }),
-    set: () => Promise.resolve({ ok: true }),
-  } as unknown as Pick<Deno.Kv, "get" | "set">;
+  const store: ArticleCache = {
+    getBytes: () => Promise.resolve(null),
+    putBytes: () => Promise.resolve(),
+  };
   try {
     await assertRejects(
-      () => fetchContent("https://example.com/not-modified", undefined, store),
+      () =>
+        fetchContent(
+          "https://example.com/not-modified",
+          undefined,
+          store,
+          PUBLIC_DNS,
+        ),
       "HTTP 304",
       "a 304 article response",
     );
@@ -210,7 +231,7 @@ Deno.test("a 304 is not an article either", async () => {
   }
 });
 
-Deno.test("an article URL on this service's own host is refused before any fetch or cache read", async () => {
+test("an article URL on this service's own host is refused before any fetch or cache read", async () => {
   // The second-order amplification loop: the feed's item links back at this service, which would expand it
   // again, ten items at a time (full-rss-qxz). The refusal happens in egress.ts, so it precedes both the
   // network and the KV read.
@@ -221,13 +242,13 @@ Deno.test("an article URL on this service's own host is refused before any fetch
     fetched++;
     return Promise.resolve(new Response(PAGE));
   }) as typeof globalThis.fetch;
-  const store = {
-    get: () => {
+  const store: ArticleCache = {
+    getBytes: () => {
       cacheReads++;
-      return Promise.resolve({ value: null });
+      return Promise.resolve(null);
     },
-    set: () => Promise.resolve({ ok: true }),
-  } as unknown as Pick<Deno.Kv, "get" | "set">;
+    putBytes: () => Promise.resolve(),
+  };
   try {
     await assertRejects(
       () =>
@@ -247,20 +268,20 @@ Deno.test("an article URL on this service's own host is refused before any fetch
   }
 });
 
-Deno.test("an egress policy does not block articles on other hosts", async () => {
+test("an egress policy does not block articles on other hosts", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch =
     (() => Promise.resolve(new Response(PAGE))) as typeof globalThis.fetch;
-  const store = {
-    get: () => Promise.resolve({ value: null }),
-    set: () => Promise.resolve({ ok: true }),
-  } as unknown as Pick<Deno.Kv, "get" | "set">;
+  const store: ArticleCache = {
+    getBytes: () => Promise.resolve(null),
+    putBytes: () => Promise.resolve(),
+  };
   try {
     const html = await fetchContent(
       "https://example.com/post",
       undefined,
       store,
-      { selfOrigins: ["https://service.test"] },
+      { ...PUBLIC_DNS, selfOrigins: ["https://service.test"] },
     );
     assertIncludes(html, "Hello world.", "a public article still expands");
   } finally {
@@ -268,7 +289,7 @@ Deno.test("an egress policy does not block articles on other hosts", async () =>
   }
 });
 
-Deno.test("fetchContent rejects a URL that cannot be parsed, before any network call", async () => {
+test("fetchContent rejects a URL that cannot be parsed, before any network call", async () => {
   await assertRejects(
     () => fetchContent("not a url"),
     "Invalid URL not a url",
@@ -276,7 +297,7 @@ Deno.test("fetchContent rejects a URL that cannot be parsed, before any network 
   );
 });
 
-Deno.test("fetchContent refuses a private or local article URL, before any network call", async () => {
+test("fetchContent refuses a private or local article URL, before any network call", async () => {
   // The second-order SSRF lived here: an attacker's feed could point an article link at localhost or a
   // cloud metadata address and this service would fetch it. egress.ts now refuses such targets up front
   // (full-rss-apm), and no fetch stub is needed to prove it - nothing may be fetched at all.
@@ -305,18 +326,17 @@ Deno.test("fetchContent refuses a private or local article URL, before any netwo
   cache write per caller, with every copy holding its own buffers at the same moment.
 
   These tests drive the injectable `store`, so they need no KV and no network: the only upstream work they
-  count is the stubbed `fetch`, and the only cache work they count is the stub's `set`.
+  count is the stubbed `fetch`, and the only cache work they count is the stub's `putBytes`.
 */
-const countingStore = (writes: { count: number }) =>
-  ({
-    get: () => Promise.resolve({ value: null }),
-    set: () => {
-      writes.count++;
-      return Promise.resolve({ ok: true });
-    },
-  }) as unknown as Pick<Deno.Kv, "get" | "set">;
+const countingStore = (writes: { count: number }): ArticleCache => ({
+  getBytes: () => Promise.resolve(null),
+  putBytes: () => {
+    writes.count++;
+    return Promise.resolve();
+  },
+});
 
-Deno.test("concurrent expansions of one article share a single fetch", async () => {
+test("concurrent expansions of one article share a single fetch", async () => {
   const originalFetch = globalThis.fetch;
   let fetches = 0;
   let release: () => void = () => {};
@@ -330,10 +350,10 @@ Deno.test("concurrent expansions of one article share a single fetch", async () 
   const store = countingStore(writes);
   const url = "https://example.com/single-flight";
   try {
-    const first = fetchContent(url, undefined, store);
+    const first = fetchContent(url, undefined, store, PUBLIC_DNS);
     // Let the first call reach the in-flight map before the second one looks for it.
     await new Promise((resolve) => setTimeout(resolve, 1));
-    const second = fetchContent(url, undefined, store);
+    const second = fetchContent(url, undefined, store, PUBLIC_DNS);
     release();
     const [a, b] = await Promise.all([first, second]);
     assertEqual(fetches, 1, "one upstream fetch for two concurrent callers");
@@ -345,7 +365,7 @@ Deno.test("concurrent expansions of one article share a single fetch", async () 
   }
 });
 
-Deno.test("a failed expansion is shared with waiters but not remembered", async () => {
+test("a failed expansion is shared with waiters but not remembered", async () => {
   const originalFetch = globalThis.fetch;
   let fetches = 0;
   let release: () => void = () => {};
@@ -359,9 +379,9 @@ Deno.test("a failed expansion is shared with waiters but not remembered", async 
   const store = countingStore(writes);
   const url = "https://example.com/single-flight-error";
   try {
-    const first = fetchContent(url, undefined, store);
+    const first = fetchContent(url, undefined, store, PUBLIC_DNS);
     await new Promise((resolve) => setTimeout(resolve, 1));
-    const second = fetchContent(url, undefined, store);
+    const second = fetchContent(url, undefined, store, PUBLIC_DNS);
     release();
     const [a, b] = await Promise.allSettled([first, second]);
     assertEqual(a.status, "rejected", "the first caller sees the failure");
@@ -370,7 +390,7 @@ Deno.test("a failed expansion is shared with waiters but not remembered", async 
     // The entry is removed when the run settles, so the next caller tries again rather than re-reading a
     // remembered failure.
     await assertRejects(
-      () => fetchContent(url, undefined, store),
+      () => fetchContent(url, undefined, store, PUBLIC_DNS),
       "HTTP 500",
       "a later call expands the article again",
     );
@@ -380,7 +400,7 @@ Deno.test("a failed expansion is shared with waiters but not remembered", async 
   }
 });
 
-Deno.test("callers under different egress policies do not share one expansion", async () => {
+test("callers under different egress policies do not share one expansion", async () => {
   // The policy decides which redirect hops an expansion may follow, so two callers must not be handed an
   // article whose hop decisions were made against the other caller's configuration (full-rss-647).
   const originalFetch = globalThis.fetch;
@@ -395,9 +415,11 @@ Deno.test("callers under different egress policies do not share one expansion", 
   try {
     const [a, b] = await Promise.all([
       fetchContent(url, undefined, store, {
+        ...PUBLIC_DNS,
         selfOrigins: ["https://one.test"],
       }),
       fetchContent(url, undefined, store, {
+        ...PUBLIC_DNS,
         selfOrigins: ["https://two.test"],
       }),
     ]);
@@ -408,7 +430,7 @@ Deno.test("callers under different egress policies do not share one expansion", 
   }
 });
 
-Deno.test("callers that both miss the cache still coalesce", async () => {
+test("callers that both miss the cache still coalesce", async () => {
   // The registration race: the cache read is a suspension point, so two callers arriving together can both
   // find the in-flight map empty, both read the cache, and then both start an expansion - measured as three
   // fetches of one article from three concurrent requests for one cold feed. The lookup and the registration
@@ -424,18 +446,18 @@ Deno.test("callers that both miss the cache still coalesce", async () => {
     return new Response(PAGE);
   }) as typeof globalThis.fetch;
   const writes = { count: 0 };
-  const slowStore = {
-    get: () =>
-      new Promise((resolve) => setTimeout(() => resolve({ value: null }), 20)),
-    set: () => {
+  const slowStore: ArticleCache = {
+    getBytes: () =>
+      new Promise((resolve) => setTimeout(() => resolve(null), 20)),
+    putBytes: () => {
       writes.count++;
-      return Promise.resolve({ ok: true });
+      return Promise.resolve();
     },
-  } as unknown as Pick<Deno.Kv, "get" | "set">;
+  };
   const url = "https://example.com/slow-cache-read";
   try {
-    const first = fetchContent(url, undefined, slowStore);
-    const second = fetchContent(url, undefined, slowStore);
+    const first = fetchContent(url, undefined, slowStore, PUBLIC_DNS);
+    const second = fetchContent(url, undefined, slowStore, PUBLIC_DNS);
     await new Promise((resolve) => setTimeout(resolve, 40));
     release();
     const [a, b] = await Promise.all([first, second]);
@@ -447,7 +469,7 @@ Deno.test("callers that both miss the cache still coalesce", async () => {
   }
 });
 
-Deno.test("callers with different DNS policies do not share one expansion", async () => {
+test("callers with different DNS policies do not share one expansion", async () => {
   // The resolver is part of the egress policy: it is what each redirect hop is validated against. Sharing one
   // fetch between a lax caller and a strict one handed the strict caller an article fetched through a hop its
   // own policy refuses (full-rss-515, found reviewing full-rss-ca7): here the article redirects to a host the
@@ -512,7 +534,7 @@ Deno.test("callers with different DNS policies do not share one expansion", asyn
   }
 });
 
-Deno.test("a cached article is not served across egress policies", async () => {
+test("a cached article is not served across egress policies", async () => {
   // The in-flight fix covered concurrent callers; the CACHE was still keyed by the URL alone, so a lax caller
   // could fill it and a strict caller was then handed that article without its own redirect policy ever being
   // consulted (full-rss-54i, found reviewing full-rss-515). The bytes in the cache are the product of a fetch
@@ -534,14 +556,13 @@ Deno.test("a cached article is not served across egress policies", async () => {
   }) as typeof globalThis.fetch;
   // A real store: it returns what was written, so the second call is a genuine cache hit.
   const entries = new Map<string, Uint8Array<ArrayBuffer>>();
-  const store = {
-    get: (key: Deno.KvKey[]) =>
-      Promise.resolve({ value: entries.get(key.join("|")) ?? null }),
-    set: (key: Deno.KvKey[], value: Uint8Array<ArrayBuffer>) => {
-      entries.set(key.join("|"), value);
-      return Promise.resolve({ ok: true });
+  const store: ArticleCache = {
+    getBytes: (key) => Promise.resolve(entries.get(key) ?? null),
+    putBytes: (key, value) => {
+      entries.set(key, value);
+      return Promise.resolve();
     },
-  } as unknown as Pick<Deno.Kv, "get" | "set">;
+  };
   const url = "https://first.test/article";
   const permissive = { resolveDns: () => Promise.resolve(["8.8.8.8"]) };
   const strict = {
@@ -573,11 +594,11 @@ Deno.test("a cached article is not served across egress policies", async () => {
   }
 });
 
-Deno.test("a restart does not let a new process read an old resolver's cache", async () => {
+test("a restart does not let a new process read an old resolver's cache", async () => {
   // The resolver's identity is an ordinal that only means anything inside one process, while the cache it takes
-  // part in (`Deno.Kv`) survives a restart. Two module instances stand in for two processes - Deno treats the
-  // query string as a different module - so the second instance assigns its ordinal 1 to a DIFFERENT resolver,
-  // exactly as a fresh process would (full-rss-dtc, found reviewing full-rss-54i).
+  // part in (Workers KV) survives a restart. Resetting Vitest's module registry stands in for a fresh isolate
+  // or process, so the second instance assigns its ordinal 1 to a DIFFERENT resolver, exactly as a fresh
+  // process would (full-rss-dtc, found reviewing full-rss-54i).
   const originalFetch = globalThis.fetch;
   globalThis.fetch = ((input: string | URL | Request) => {
     const url = String(input instanceof Request ? input.url : input);
@@ -592,14 +613,13 @@ Deno.test("a restart does not let a new process read an old resolver's cache", a
     return Promise.resolve(new Response(PAGE));
   }) as typeof globalThis.fetch;
   const entries = new Map<string, Uint8Array<ArrayBuffer>>();
-  const sharedStore = {
-    get: (key: Deno.KvKey[]) =>
-      Promise.resolve({ value: entries.get(key.join("|")) ?? null }),
-    set: (key: Deno.KvKey[], value: Uint8Array<ArrayBuffer>) => {
-      entries.set(key.join("|"), value);
-      return Promise.resolve({ ok: true });
+  const sharedStore: ArticleCache = {
+    getBytes: (key) => Promise.resolve(entries.get(key) ?? null),
+    putBytes: (key, value) => {
+      entries.set(key, value);
+      return Promise.resolve();
     },
-  } as unknown as Pick<Deno.Kv, "get" | "set">;
+  };
   const url = "https://first.test/article";
   const permissive = { resolveDns: () => Promise.resolve(["8.8.8.8"]) };
   const strict = {
@@ -607,6 +627,7 @@ Deno.test("a restart does not let a new process read an old resolver's cache", a
       Promise.resolve([host === "second.test" ? "127.0.0.1" : "8.8.8.8"]),
   };
   try {
+    vi.resetModules();
     const beforeRestart = await import("../../content.ts");
     const lax = await beforeRestart.fetchContent(
       url,
@@ -617,7 +638,8 @@ Deno.test("a restart does not let a new process read an old resolver's cache", a
     assertIncludes(lax, "Hello world.", "the lax process caches the article");
     assertEqual(entries.size, 1, "and leaves it in the persistent cache");
     // The "new process": same persisted cache, a brand-new module instance.
-    const afterRestart = await import("../../content.ts?restart=1");
+    vi.resetModules();
+    const afterRestart = await import("../../content.ts");
     await assertRejects(
       () => afterRestart.fetchContent(url, undefined, sharedStore, strict),
       "private address",

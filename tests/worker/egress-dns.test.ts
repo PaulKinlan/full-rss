@@ -185,11 +185,19 @@ describe("egress.ts in Cloudflare Workers runtime", () => {
   });
 
   it("enforces self-origin and self-address amplification guards (including v6-mapped & unknown-self fail-closed)", async () => {
-    const selfOrigins = parseSelfHosts("full-rss.kinlan-test.workers.dev");
-    expect(selfOrigins).toEqual(["https://full-rss.kinlan-test.workers.dev"]);
+    const selfOrigins = parseSelfHosts(
+      "fullrss.dev,full-rss.kinlan-test.workers.dev",
+    );
+    expect(selfOrigins).toEqual([
+      "https://fullrss.dev",
+      "https://full-rss.kinlan-test.workers.dev",
+    ]);
 
     for (
       const url of [
+        "https://fullrss.dev/?url=https://example.com/rss",
+        "http://fullrss.dev/feed",
+        "https://fullrss.dev./feed",
         "https://full-rss.kinlan-test.workers.dev/?url=https://example.com/rss",
         "http://full-rss.kinlan-test.workers.dev/feed",
         "https://full-rss.kinlan-test.workers.dev./feed",

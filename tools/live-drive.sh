@@ -1,32 +1,29 @@
 #!/usr/bin/env bash
 # live-drive.sh — drive the REAL request path with REAL network for one public upstream feed, in two
-# trees, and diff the served documents: the canonical checkout (origin/main, pre-refresh) against this
-# tree. Written for the dependency refresh (full-rss-vek) so every future refresh can rerun it.
+# trees, and diff the served documents: the baseline checkout (origin/main, pre-refresh) against this
+# tree. Written for dependency refreshes (full-rss-vek) so every future refresh can rerun it.
 #
 # The driver imports `handleRequest` — the boundary the integration suite already treats as the HTTP
-# contract — rather than binding a socket: Deno.serve's default port (:8000) is fleet/vmui's on this VM,
-# and the socket layer is Deno core, which a lockfile change cannot alter. Everything a dependency can
-# change (feed parse, egress-guarded article expansion, sanitize, export, serialization) runs for real,
-# with the process's own fetch, no stubs.
+# contract — rather than binding a socket: everything a dependency can change (feed parse, egress-guarded
+# article expansion, sanitize, export, serialization) runs for real, with the runtime's own fetch, no stubs.
 #
 # NEITHER tree is written to at all (full-rss-ua2): the baseline is a /tmp snapshot, and both drivers are
-# generated under /tmp too and import server.ts by ABSOLUTE path. Only DENO_DIR (module cache, KV) is touched,
-# and that is not inside any checkout. A trap alone would not be enough: it removes the file on the paths that
-# emit a signal, but a SIGKILL (the reaper's) runs no handler, and any file left behind is an untracked
-# root-level .ts in a checkout - which the fast gate rejects as unmapped and fleet-handoff rejects as dirty.
+# generated under /tmp too and import server.ts by ABSOLUTE path. A trap alone would not be enough: it
+# removes the file on the paths that emit a signal, but a SIGKILL runs no handler, and any file left behind
+# is an untracked root-level .ts in a checkout - which the fast gate rejects as unmapped.
 set -uo pipefail
 
 THIS_TREE="$(cd "$(dirname "$0")/.." && pwd)"
 FEED_URL="https://cdn.jsdelivr.net/gh/PaulKinlan/full-rss@8f51a8c62a1b50dc9c08a09d5b714bae93f862fd/tests/fixtures/live-drive-feed.xml" # this repo's fixture at the pinned sha, via jsDelivr: byte-stable, 2 items, 1 expansion
-OUT=${FULL_RSS_LIVE_DRIVE_OUT:-/tmp/full-rss-live-drive}  # overridable so the drive can be exercised with a stub deno, no network
+OUT=${FULL_RSS_LIVE_DRIVE_OUT:-/tmp/full-rss-live-drive}  # overridable so the drive can be exercised with a stub node, no network
 mkdir -p "$OUT"
 # The baseline tree is a THROWAWAY snapshot of origin/main in /tmp (full-rss-ryg): never the canonical
-# checkout ~/full-rss - no lane writes there, not even a temp file - and never a worktree (that would
-# write worktree metadata into the shared .git). git archive reads objects only.
+# checkout - no lane writes there, not even a temp file - and never a worktree (that would write worktree
+# metadata into the shared .git). git archive reads objects only.
 # Under OUT, deliberately: the snapshot and the sha that vouches for it must live and die together. While
 # BASELINE was a fixed path and its marker was written under OUT, a stubbed run with its own OUT
 # re-snapshotted the shared directory from a throwaway repo, left the real marker in place, and the next
-# real drive compared against a baseline with no deno.json in it (full-rss-ua2).
+# real drive compared against a baseline with no package.json in it (full-rss-ua2).
 BASELINE="$OUT/baseline"
 
 # One drive at a time per OUT (full-rss-ua2). Two runs share the same evidence filenames and the same
@@ -39,7 +36,7 @@ flock -n 9 || { echo "FAIL: another live drive is already running against $OUT (
 # Cleanup is a trap, not the happy path: the EXIT handler covers the normal path, and INT/TERM EXIT via
 # `exit 143` rather than a bare handler - bash RESUMES after a trapped signal once the handler returns, so a
 # handler that only rm's lets a killed drive carry on into the next phase and write a fresh driver behind it.
-cleanup() { rm -f "$OUT/driver.ts" "$OUT/home.ts"; }
+cleanup() { rm -f "$OUT/driver.ts" "$OUT/driver.ts.tmp" "$OUT/home.ts" "$OUT/home.ts.tmp"; }
 trap cleanup EXIT
 trap 'exit 143' INT TERM
 
@@ -54,7 +51,7 @@ if [ "$(cat "$BASELINE/.snapshot-sha" 2>/dev/null)" != "$BASE_SHA" ]; then
   git -C "$THIS_TREE" archive origin/main | tar -x -C "$BASELINE" \
     || { echo "FAIL: the baseline snapshot failed"; exit 2; }
   # A snapshot that cannot drive is not a baseline: say so here, not 40 lines later as a missing import.
-  for f in server.ts deno.json deno.lock; do
+  for f in server.ts package.json package-lock.json; do
     [ -f "$BASELINE/$f" ] || { echo "FAIL: baseline snapshot of $BASE_SHA has no $f"; exit 2; }
   done
   printf '%s' "$BASE_SHA" > "$BASELINE/.snapshot-sha"
@@ -62,8 +59,8 @@ fi
 echo "baseline: origin/main ${BASE_SHA:0:12} snapshotted at $BASELINE"  # substring, not `cut`: cut reads a FILE
 
 # The self-expansion refusal needs the service to know its own origins (full-rss-7mo): unset, the
-# service fail-closes rather than guess its identity from the client-chosen Host header. Both trees
-# get the same value - it only identifies the service, no request in this drive targets it.
+# service falls back to the client-chosen Host header. Both trees get the same value - it only identifies
+# the service, no request in this drive targets it.
 export FULL_RSS_SELF_HOSTS="localhost"
 
 # The driver: real handleRequest, real fetch, no stubs. The service logs its progress on the console
@@ -72,23 +69,34 @@ export FULL_RSS_SELF_HOSTS="localhost"
 # ABSOLUTE path, because the one thing this tool may never do is write into the tree it drives (full-rss-ua2).
 # The placeholder is substituted rather than interpolated: the inlined script contains ${...} itself.
 make_driver() { # tree
-  cat > "$OUT/driver.ts" <<'EOF'
+  cat > "$OUT/driver.ts.tmp" <<'EOF'
+import process from "node:process";
 import { handleRequest } from "__TREE__/server.ts";
 const toStderr = (...args: unknown[]) => {
-  Deno.stderr.writeSync(new TextEncoder().encode(args.map(String).join(" ") + "\n"));
+  process.stderr.write(args.map(String).join(" ") + "\n");
 };
 console.log = toStderr;
 console.info = toStderr;
 console.warn = toStderr;
 console.error = toStderr;
-const feedUrl = Deno.args[0];
+const feedUrl = process.argv[2];
+const store = new Map<string, Uint8Array<ArrayBuffer>>();
+const articleCache = {
+  getBytes: (key: string) => Promise.resolve(store.get(key) ?? null),
+  putBytes: (key: string, value: Uint8Array<ArrayBuffer>) => {
+    store.set(key, value);
+    return Promise.resolve();
+  },
+};
 const res = await handleRequest(
   new Request(`http://localhost/?url=${encodeURIComponent(feedUrl)}`),
+  { articleCache },
 );
-Deno.stderr.writeSync(new TextEncoder().encode(`STATUS:${res.status}\n`));
-Deno.stdout.write(new Uint8Array(await res.arrayBuffer()));
+process.stderr.write(`STATUS:${res.status}\n`);
+process.stdout.write(new Uint8Array(await res.arrayBuffer()));
 EOF
-  sed -i "s|__TREE__|$1|" "$OUT/driver.ts"   # '|' because a path may contain '/', and '#' may appear in one
+  sed "s|__TREE__|$1|" "$OUT/driver.ts.tmp" > "$OUT/driver.ts"
+  rm -f "$OUT/driver.ts.tmp"
 }
 
 drive() { # tree outfile
@@ -98,10 +106,7 @@ drive() { # tree outfile
   # Loud, so a flake can never be mistaken for a pass it did not get.
   local attempt rc
   for attempt in 1 2; do
-    # --config/--frozen-lockfile: the entrypoint is in /tmp, so without them the tree's import map (cheerio,
-    # marked, @feed/feed) would not resolve and Deno would resolve against no lockfile at all.
-    deno run --config "$1/deno.json" --frozen-lockfile \
-      --allow-net --allow-env --unstable-kv "$OUT/driver.ts" "$FEED_URL" \
+    NODE_PATH="$1/node_modules" node "$OUT/driver.ts" "$FEED_URL" \
       > "$2" 2> "$2.err"
     rc=$?
     [ $rc -eq 0 ] && grep -q "^STATUS:200$" "$2.err" && return 0
@@ -131,13 +136,15 @@ echo "== driving the REFRESHED tree (this branch) from $THIS_TREE"
 drive "$THIS_TREE" "$OUT/new-feed.xml" || exit 2
 
 echo "== index page (refreshed tree)"
-cat > "$OUT/home.ts" <<'EOF'
+cat > "$OUT/home.ts.tmp" <<'EOF'
+import process from "node:process";
 import { handleRequest } from "__TREE__/server.ts";
 const res = await handleRequest(new Request("http://localhost/"));
-Deno.stdout.write(new Uint8Array(await res.arrayBuffer()));
+process.stdout.write(new Uint8Array(await res.arrayBuffer()));
 EOF
-sed -i "s|__TREE__|$THIS_TREE|" "$OUT/home.ts"
-deno run --config "$THIS_TREE/deno.json" --frozen-lockfile --allow-net --allow-env "$OUT/home.ts" \
+sed "s|__TREE__|$THIS_TREE|" "$OUT/home.ts.tmp" > "$OUT/home.ts"
+rm -f "$OUT/home.ts.tmp"
+NODE_PATH="$THIS_TREE/node_modules" node "$OUT/home.ts" \
   > "$OUT/new-home.html" 2> "$OUT/new-home.err"
 if [ ! -s "$OUT/new-home.html" ]; then
   echo "FAIL: index page empty:"; tail -3 "$OUT/new-home.err"; exit 1
@@ -159,7 +166,7 @@ echo "new index page: $(wc -c < "$OUT/new-home.html") bytes, title: $(grep -o '<
 # are library defaults that @feed/feed 1.3.0 changed (en -> en-US, new generator string); the root
 # element's xmlns layout went multi-line with an added xmlns:media. Everything else must be identical.
 normalize() {
-  sed -z -E 's#<rss[^>]*>#<rss/>#g; s#<lastBuildDate>[^<]*</lastBuildDate>#<lastBuildDate/>#g; s#<pubDate>[^<]*</pubDate>#<pubDate/>#g; s#<language>[^<]*</language>#<language/>#g; s#<generator>[^<]*</generator>#<generator/>#g' "$1" | tr -d '\000'
+  perl -0777 -pe 's#<rss[^>]*>#<rss/>#g; s#<lastBuildDate>[^<]*</lastBuildDate>#<lastBuildDate/>#g; s#<pubDate>[^<]*</pubDate>#<pubDate/>#g; s#<language>[^<]*</language>#<language/>#g; s#<generator>[^<]*</generator>#<generator/>#g' "$1"
 }
 if diff <(normalize "$OUT/old-feed.xml") <(normalize "$OUT/new-feed.xml") > "$OUT/feed.diff"; then
   echo "PARITY: served documents identical (modulo lastBuildDate)"

@@ -5,6 +5,12 @@
   "compatibility_date": "2026-11-29",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
+  "routes": [
+    {
+      "pattern": "fullrss.dev",
+      "custom_domain": true
+    }
+  ],
   "observability": {
     "enabled": true,
     "logs": {
@@ -23,7 +29,7 @@
     }
   ],
   "vars": {
-    "FULL_RSS_SELF_HOSTS": "full-rss.kinlan-test.workers.dev"
+    "FULL_RSS_SELF_HOSTS": "fullrss.dev,full-rss.kinlan-test.workers.dev"
   },
   // Use @mixmark-io/domino for HTML parsing inside Workers instead of turndown's browser build
   "alias": {

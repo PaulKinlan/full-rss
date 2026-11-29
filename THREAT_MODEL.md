@@ -1,13 +1,12 @@
 # Threat Model — full-rss
 
-full-rss is an HTTP service (deployed on Cloudflare Workers via `worker.ts`, and
-compatible with Deno Deploy via `main.ts`) that takes a requester's `?url=`,
-fetches that RSS/Atom feed, fetches each article the feed links to, and returns
-a new RSS 2.0 document whose items carry the full article content. On Cloudflare
-Workers it runs with `nodejs_compat`, Workers KV (`ARTICLE_CACHE`, namespace
+full-rss is an HTTP service deployed on **Cloudflare Workers** (`worker.ts`,
+live at `https://fullrss.dev`) that takes a requester's `?url=`, fetches that
+RSS/Atom feed, fetches each article the feed links to, and returns a new RSS 2.0
+document whose items carry the full article content. It runs on Cloudflare
+Workers with `nodejs_compat`, Workers KV (`ARTICLE_CACHE`, namespace
 `full-rss-cache`) for gzipped article caching, and the Cloudflare Cache API
-(`caches.default`) for short-TTL expanded feed caching. On Deno Deploy it runs
-with `--allow-net --allow-env` and Deno KV.
+(`caches.default`) for short-TTL expanded feed caching.
 
 This document records what the service trusts, what it refuses, and which
 residuals are accepted on purpose. The egress design lives in `egress.ts` and is
@@ -103,7 +102,7 @@ Refuses, with `BlockedUrlError` (so callers can answer 403 rather than 500):
     **closed** rather than quietly checking one spelling less (`full-rss-pxq`;
     the lookup is retried, and the service logs the degraded mode once per retry
     window). A target's resolved ADDRESSES are deliberately not compared against
-    ours: behind a shared CDN or reverse proxy (Cloudflare, a Deno Deploy edge,
+    ours: behind a shared CDN or reverse proxy (Cloudflare, Fastly,
     Vercel) thousands of unrelated sites share our address, so that comparison
     refused every ordinary feed on the same front - a worse failure than the
     hole it closed (full-rss-og0). An alias hostname pointing at this service is
@@ -127,16 +126,13 @@ the fetch, as does an empty answer set. Fail-closed everywhere:
   was never checked (full-rss-2h8); "no records of that type" (NODATA) is not a
   failure — it is how a v4-only or v6-only host answers — and contributes no
   answers instead of refusing the URL;
-- on Deno, DNS validation uses `Deno.resolveDns` and is skipped only when the
-  process has no `--allow-net` permission (keeping offline unit suites
-  network-free);
-- **Cloudflare Workers runtime differences:** Cloudflare Workers has no
-  `Deno.resolveDns`, and `workerd`'s `node:dns/promises` implementation mixes
-  CNAME targets (`type: 5`) into `resolve4()`/`resolve6()` results without
-  `AbortSignal` support. Therefore, on Workers `egress.ts` queries Cloudflare's
-  DNS-over-HTTPS JSON API (`https://cloudflare-dns.com/dns-query`, RFC 8427)
-  directly for both `A` and `AAAA` with `redirect: "manual"`, a 10-second
-  per-query timeout combined with the caller's signal, and a 64 KiB body cap:
+- **Cloudflare Workers DoH validation:** `workerd`'s `node:dns/promises`
+  implementation mixes CNAME targets (`type: 5`) into `resolve4()`/`resolve6()`
+  results without `AbortSignal` support. Therefore `egress.ts` queries
+  Cloudflare's DNS-over-HTTPS JSON API (`https://cloudflare-dns.com/dns-query`,
+  RFC 8427) directly for both `A` and `AAAA` with `redirect: "manual"`, a
+  10-second per-query timeout combined with the caller's signal, and a 64 KiB
+  body cap:
   - only RCODE `Status === 0` (`NOERROR`) is accepted (`SERVFAIL`, `NXDOMAIN`,
     `REFUSED`, non-200 HTTP, or malformed JSON all fail closed);
   - any `type: 5` (CNAME) record in the answer chain is checked against
@@ -155,14 +151,14 @@ the fetch, as does an empty answer set. Fail-closed everywhere:
 
 ### Cloudflare Workers storage and request isolation
 
-- **Workers KV (`ARTICLE_CACHE`):** replaces Deno KV on Cloudflare Workers using
-  native `expirationTtl: 60` (matching the 60-second TTL and KV's minimum TTL).
-  Keys are fixed 132-byte ASCII strings `v1:<sha256(url)>:<sha256(policyKey)>`
-  (staying well under KV's 512-byte key limit regardless of how many
-  `FULL_RSS_SELF_HOSTS` are configured) while preserving exact per-policy cache
-  isolation. Payloads are gzipped Markdown (`<= 5 MiB` uncompressed, well under
-  KV's 25 MiB value limit) and are decompressed through `readCappedStream` and
-  sanitized via `sanitize-html` on every read.
+- **Workers KV (`ARTICLE_CACHE`):** uses native `expirationTtl: 60` (matching
+  the 60-second TTL and KV's minimum TTL). Keys are fixed 132-byte ASCII strings
+  `v1:<sha256(url)>:<sha256(policyKey)>` (staying well under KV's 512-byte key
+  limit regardless of how many `FULL_RSS_SELF_HOSTS` are configured) while
+  preserving exact per-policy cache isolation. Payloads are gzipped Markdown
+  (`<= 5 MiB` uncompressed, well under KV's 25 MiB value limit) and are
+  decompressed through `readCappedStream` and sanitized via `sanitize-html` on
+  every read.
 - **Cloudflare Cache API (`caches.default`):** when `FULL_RSS_SELF_HOSTS` is
   explicitly configured, `server.ts` optionally caches `200 OK` expanded RSS 2.0
   responses for 60 seconds via `ctx.waitUntil` under a synthetic key containing
@@ -351,7 +347,7 @@ Known limits that are accepted deliberately:
    take up to 5 redirect hops**, every hop re-validated and re-fetched — so up
    to 66 outbound requests, plus a DNS lookup per hop, bounded in time and size
    individually and by the request deadline overall (full-rss-sbu). Global
-   platform limits (Deno Deploy) are the backstop.
+   Cloudflare Workers platform limits (subrequests, CPU, memory) are the backstop.
 6. **Timeouts are best-effort bounds.** `AbortSignal` only cancels work that
    observes it; the 30-second request race in `server.ts` bounds even
    non-cancellable work (DNS, KV, parsing) for the response, though the losing
@@ -401,10 +397,10 @@ more — `tools/single-egress.sh` fails the build when any `*.ts` file outside
 reaches the network, and it runs in both gate tiers. It catches the platform
 fetch in its spellings (called, passed as a value, `globalThis.fetch`,
 `self.fetch`, `window.fetch`, `globalThis["fetch"]`, and a rename through
-destructuring), the other outbound entry points (`Deno.connect`, `connectTls`,
-`createHttpClient`, `resolveDns`, `WebSocket`, `EventSource`, `XMLHttpRequest`,
-`node:http(s)`/`net`/`tls`/`dgram`/`http2`/`dns`, `cloudflare:sockets`), and a
-listener anywhere but `server.ts` (full-rss-bm0). It is a grep, so its claim is
+destructuring), the other outbound entry points (`WebSocket`, `EventSource`,
+`XMLHttpRequest`, `node:http(s)`/`net`/`tls`/`dgram`/`http2`/`dns`, `undici`,
+`cloudflare:sockets`), and rogue inbound listeners (`addEventListener("fetch", ...)`,
+`createServer(`) anywhere outside `tests/` (full-rss-bm0). It is a grep, so its claim is
 bounded and stated plainly: **these spellings fail the build**, not "no other
 network path can exist" — an identifier assembled at runtime
 (`globalThis["fet" + "ch"]`) or imported from a dependency is outside what a

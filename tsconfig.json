@@ -22,8 +22,9 @@
     "content.ts",
     "egress.ts",
     "log-sanitize.ts",
+    "lib/**/*.ts",
     "templates/**/*.ts",
-    "tests/worker/**/*.ts",
+    "tests/**/*.ts",
     "worker-configuration.d.ts"
   ]
 }

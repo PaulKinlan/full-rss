@@ -8,11 +8,17 @@
 // The upstream feed is stubbed: `globalThis.fetch` is replaced per test and restored in a `finally`, so this
 // suite needs no network, no server and no KV, and it does not depend on any real site being up.
 //
-// Articles' full content is deliberately NOT asserted here: `fetchContent` reads Deno KV, which the test
-// process does not have (`--unstable-kv` is not part of the gate). Test 6 pins what matters in both worlds —
-// an article that cannot be enriched must not remove the item from the feed.
+// Articles' full content is deliberately NOT asserted here: `fetchContent` requires an `ArticleCache`
+// binding (tested end-to-end with Workers KV in `tests/worker/worker.test.ts`). The final test pins what
+// matters in both worlds — an article that cannot be enriched must not remove the item from the feed.
+import process from "node:process";
+import { test } from "vitest";
 import { assert, assertEqual, assertIncludes } from "../asserts.ts";
-import { handleRequest, validateSelfHostsConfig } from "../../server.ts";
+import {
+  handleRequest,
+  type HandleRequestOptions,
+  validateSelfHostsConfig,
+} from "../../server.ts";
 
 const FEED = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel>
@@ -55,8 +61,16 @@ async function withStubbedFetch(
   }
 }
 
-const get = (query = ""): Promise<Response> =>
-  handleRequest(new Request(`http://localhost/${query}`));
+const PUBLIC_DNS = () => Promise.resolve(["93.184.216.34"]);
+
+const get = (
+  query = "",
+  options?: HandleRequestOptions,
+): Promise<Response> =>
+  handleRequest(new Request(`http://localhost/${query}`), {
+    resolveDns: PUBLIC_DNS,
+    ...options,
+  });
 
 // The part of the policy every response carries, whatever the body is: a page, the feed, or the plain-text
 // method rejection (full-rss-cl4). Asserted separately from the content type so each response can say what
@@ -89,7 +103,7 @@ const assertHtmlHeaders = (res: Response): void => {
   assertHardenedHeaders(res);
 };
 
-Deno.test("a non-GET request is refused with 405", async () => {
+test("a non-GET request is refused with 405", async () => {
   const res = await handleRequest(
     new Request("http://localhost/", { method: "POST" }),
   );
@@ -110,7 +124,7 @@ Deno.test("a non-GET request is refused with 405", async () => {
   assertHardenedHeaders(res);
 });
 
-Deno.test("no url renders the index page", async () => {
+test("no url renders the index page", async () => {
   const res = await get();
   assertEqual(res.status, 200, "status");
   assertHtmlHeaders(res);
@@ -121,7 +135,7 @@ Deno.test("no url renders the index page", async () => {
   );
 });
 
-Deno.test("an unusable url is refused with 400 and the warning page", async () => {
+test("an unusable url is refused with 400 and the warning page", async () => {
   const res = await get("?url=not-a-url");
   assertEqual(res.status, 400, "status");
   assertHtmlHeaders(res);
@@ -132,7 +146,7 @@ Deno.test("an unusable url is refused with 400 and the warning page", async () =
   );
 });
 
-Deno.test("a url aimed at a private or local target is refused with 403", async () => {
+test("a url aimed at a private or local target is refused with 403", async () => {
   // The first-order SSRF: ?url= used to be fetched with a syntax check only. The guard refuses such
   // targets before any fetch (no stub needed - nothing may be fetched at all), and the boundary answer
   // is its own status so a requester can tell a typo (400) from a refused target (403).
@@ -155,11 +169,11 @@ Deno.test("a url aimed at a private or local target is refused with 403", async 
   }
 });
 
-Deno.test("an IP literal is refused when the service cannot resolve its own addresses", async () => {
-  // The wiring half of full-rss-pxq: egress.ts refuses an IP literal when `selfAddresses` is null, and this
-  // suite runs without net permission, so the server's own lookup comes back empty and must pass null rather
-  // than an empty array - otherwise the literal guard is silently absent in exactly the deployments that need
-  // it. Nothing may be fetched: the refusal happens while parsing the target.
+test("an IP literal is refused when the service cannot resolve its own addresses", async () => {
+  // The wiring half of full-rss-pxq: egress.ts refuses an IP literal when `selfAddresses` is null. Passing a
+  // failing DNS resolver models a deployment whose own lookup fails and must pass null rather than an empty
+  // array - otherwise the literal guard is silently absent in exactly the deployments that need it. Nothing
+  // may be fetched: the refusal happens while parsing the target.
   let fetches = 0;
   await withStubbedFetch(
     () => {
@@ -167,7 +181,9 @@ Deno.test("an IP literal is refused when the service cannot resolve its own addr
       return new Response("unexpected", { status: 200 });
     },
     async () => {
-      const res = await get("?url=http%3A%2F%2F93.184.216.34%2Ffeed.xml");
+      const res = await get("?url=http%3A%2F%2F93.184.216.34%2Ffeed.xml", {
+        resolveDns: () => Promise.reject(new Error("DNS unavailable")),
+      });
       assertEqual(res.status, 403, "status");
       assertHtmlHeaders(res);
       assertIncludes(
@@ -180,7 +196,7 @@ Deno.test("an IP literal is refused when the service cannot resolve its own addr
   );
 });
 
-Deno.test("a url naming this service's own origin is refused with 403 and never fetched", async () => {
+test("a url naming this service's own origin is refused with 403 and never fetched", async () => {
   // The first-order amplification: the requester asks this service to expand this service (full-rss-qxz). With
   // no FULL_RSS_SELF_HOSTS configured this suite runs the development fallback, where the origin that arrived
   // with the request is what the guard is given (see the Host-header test below for why a deployment must set
@@ -201,6 +217,7 @@ Deno.test("a url naming this service's own origin is refused with 403 and never 
       ) {
         const res = await handleRequest(
           new Request(`https://service.test/?url=${encodeURIComponent(self)}`),
+          { resolveDns: PUBLIC_DNS },
         );
         assertEqual(res.status, 403, `status for ${self}`);
         assertHtmlHeaders(res);
@@ -215,14 +232,15 @@ Deno.test("a url naming this service's own origin is refused with 403 and never 
   );
 });
 
-Deno.test("a malformed FULL_RSS_SELF_HOSTS fails the boot check, not the first request", () => {
+const envMap = process.env as Record<string, string | undefined>;
+
+test("a malformed FULL_RSS_SELF_HOSTS fails the boot check, not the first request", () => {
   // Regression (full-rss-7mo): the configuration was parsed lazily, so a typo produced a healthy-looking
-  // process that refused every expansion with a 500. `serve()` now runs this before it binds the socket, so
-  // the process refuses to start - verified against the real entrypoint (`deno run main.ts` exits 1 with the
-  // parse error, and exits 0 with a valid configuration).
-  const previous = Deno.env.get("FULL_RSS_SELF_HOSTS");
+  // deployment that refused every expansion with a 500. `validateSelfHostsConfig()` validates strictly and
+  // fails loudly before handling any traffic.
+  const previous = envMap.FULL_RSS_SELF_HOSTS;
   try {
-    Deno.env.set("FULL_RSS_SELF_HOSTS", "https://service.test@attacker.test");
+    envMap.FULL_RSS_SELF_HOSTS = "https://service.test@attacker.test";
     let threw = false;
     try {
       validateSelfHostsConfig();
@@ -245,32 +263,32 @@ Deno.test("a malformed FULL_RSS_SELF_HOSTS fails the boot check, not the first r
       "a malformed value throws on every read, not just the first",
     );
 
-    Deno.env.set("FULL_RSS_SELF_HOSTS", "service.test,www.service.test");
+    envMap.FULL_RSS_SELF_HOSTS = "service.test,www.service.test";
     assertEqual(
       validateSelfHostsConfig().length,
       2,
       "a valid configuration passes the boot check",
     );
 
-    Deno.env.delete("FULL_RSS_SELF_HOSTS");
+    delete envMap.FULL_RSS_SELF_HOSTS;
     assertEqual(
       validateSelfHostsConfig().length,
       0,
       "an unset configuration is not an error (the development fallback)",
     );
   } finally {
-    if (previous === undefined) Deno.env.delete("FULL_RSS_SELF_HOSTS");
-    else Deno.env.set("FULL_RSS_SELF_HOSTS", previous);
+    if (previous === undefined) delete envMap.FULL_RSS_SELF_HOSTS;
+    else envMap.FULL_RSS_SELF_HOSTS = previous;
   }
 });
 
-Deno.test("the client's Host header cannot decide what counts as this service", async () => {
+test("the client's Host header cannot decide what counts as this service", async () => {
   // Regression (full-rss-647). `req.url` is built from the client's Host header (an absolute-form request line
   // overrides it), so the guard used to compare against the ATTACKER's host: `Host: attacker.example` plus an
   // item pointing at the service's real host reopened the amplification loop, and no address check could see
   // it. Configuration is the only trustworthy statement of identity.
-  const previous = Deno.env.get("FULL_RSS_SELF_HOSTS");
-  Deno.env.set("FULL_RSS_SELF_HOSTS", "service.test");
+  const previous = envMap.FULL_RSS_SELF_HOSTS;
+  envMap.FULL_RSS_SELF_HOSTS = "service.test";
   let fetches = 0;
   try {
     await withStubbedFetch(
@@ -291,6 +309,7 @@ Deno.test("the client's Host header cannot decide what counts as this service", 
               )
             }`,
           ),
+          { resolveDns: PUBLIC_DNS },
         );
         assertEqual(
           spoofed.status,
@@ -312,6 +331,7 @@ Deno.test("the client's Host header cannot decide what counts as this service", 
               encodeURIComponent("https://evil.test/feed.xml")
             }`,
           ),
+          { resolveDns: PUBLIC_DNS },
         );
         assertEqual(
           foreign.status,
@@ -322,12 +342,12 @@ Deno.test("the client's Host header cannot decide what counts as this service", 
       },
     );
   } finally {
-    if (previous === undefined) Deno.env.delete("FULL_RSS_SELF_HOSTS");
-    else Deno.env.set("FULL_RSS_SELF_HOSTS", previous);
+    if (previous === undefined) delete envMap.FULL_RSS_SELF_HOSTS;
+    else envMap.FULL_RSS_SELF_HOSTS = previous;
   }
 });
 
-Deno.test("a feed that redirects back to this service is refused with 403", async () => {
+test("a feed that redirects back to this service is refused with 403", async () => {
   // Redirect hops get the same policy as the first request, so a public feed that 302s back at us cannot
   // start the loop from the other end.
   await withStubbedFetch(
@@ -344,6 +364,7 @@ Deno.test("a feed that redirects back to this service is refused with 403", asyn
           "https://service.test/?url=" +
             encodeURIComponent("https://example.com/feed.xml"),
         ),
+        { resolveDns: PUBLIC_DNS },
       );
       assertEqual(res.status, 403, "status");
       assertIncludes(
@@ -355,7 +376,7 @@ Deno.test("a feed that redirects back to this service is refused with 403", asyn
   );
 });
 
-Deno.test("a feed that redirects to a private target is refused with 403", async () => {
+test("a feed that redirects to a private target is refused with 403", async () => {
   await withStubbedFetch(
     () =>
       new Response("", {
@@ -375,7 +396,7 @@ Deno.test("a feed that redirects to a private target is refused with 403", async
   );
 });
 
-Deno.test("the aggregate request deadline aborts the upstream fetch and returns 504", async () => {
+test("the aggregate request deadline aborts the upstream fetch and returns 504", async () => {
   const original = globalThis.fetch;
   let aborted = false;
   globalThis.fetch =
@@ -389,7 +410,7 @@ Deno.test("the aggregate request deadline aborts the upstream fetch and returns 
   try {
     const res = await handleRequest(
       new Request("http://localhost/?url=https://example.com/feed.xml"),
-      20,
+      { requestTimeoutMs: 20, resolveDns: PUBLIC_DNS },
     );
     assertEqual(res.status, 504, "deadline status");
     assertHtmlHeaders(res);
@@ -410,7 +431,7 @@ Deno.test("the aggregate request deadline aborts the upstream fetch and returns 
   }
 });
 
-Deno.test("a feed that cannot be fetched is a 500 with the warning page", async () => {
+test("a feed that cannot be fetched is a 500 with the warning page", async () => {
   await withStubbedFetch(
     () => new Response("gone", { status: 404 }),
     async () => {
@@ -426,7 +447,7 @@ Deno.test("a feed that cannot be fetched is a 500 with the warning page", async 
   );
 });
 
-Deno.test("a non-ok feed response's body is cancelled before the 500 is returned", async () => {
+test("a non-ok feed response's body is cancelled before the 500 is returned", async () => {
   // tm-unreleased-upstream-body: an unconsumed body pins the upstream connection in the fetch pool
   // until GC, so a run of failing upstreams holds sockets for responses nobody reads. The stub's
   // stream cancel callback is the only observable of 'the body was released', so that is the assert.
@@ -450,7 +471,7 @@ Deno.test("a non-ok feed response's body is cancelled before the 500 is returned
   assert(cancelled, "the upstream body was cancelled, not left for GC");
 });
 
-Deno.test("feed URL and fetch-error logs redact query credentials", async () => {
+test("feed URL and fetch-error logs redact query credentials", async () => {
   const log = console.log;
   const error = console.error;
   const lines: string[] = [];
@@ -480,7 +501,7 @@ Deno.test("feed URL and fetch-error logs redact query credentials", async () => 
   }
 });
 
-Deno.test("a parse error is logged as one sanitized line", async () => {
+test("a parse error is logged as one sanitized line", async () => {
   const error = console.error;
   const lines: string[] = [];
   console.error = (...parts) => lines.push(parts.join(" "));
@@ -510,7 +531,7 @@ Deno.test("a parse error is logged as one sanitized line", async () => {
   }
 });
 
-Deno.test("article enrichment errors do not log article query credentials", async () => {
+test("article enrichment errors do not log article query credentials", async () => {
   const error = console.error;
   const lines: string[] = [];
   console.error = (...parts) => lines.push(parts.join(" "));
@@ -539,7 +560,7 @@ Deno.test("article enrichment errors do not log article query credentials", asyn
   }
 });
 
-Deno.test("a valid feed comes back as RSS 2.0 with every item", async () => {
+test("a valid feed comes back as RSS 2.0 with every item", async () => {
   await withStubbedFetch(
     () => new Response(FEED_WITHOUT_LINKS, { status: 200 }),
     async () => {
@@ -577,7 +598,7 @@ Deno.test("a valid feed comes back as RSS 2.0 with every item", async () => {
   );
 });
 
-Deno.test("an article that cannot be enriched does not remove its item from the feed", async () => {
+test("an article that cannot be enriched does not remove its item from the feed", async () => {
   await withStubbedFetch(
     (url) =>
       new Response(url.includes("feed.xml") ? FEED : "not an article", {

@@ -12,7 +12,7 @@ import { Rss } from "@feed/feed";
 import type { Feed } from "@mikaelporttila/rss";
 import sanitizeHtml from "sanitize-html";
 import {
-  type ContentStore,
+  type ArticleCache,
   fetchContent,
   type FetchContentOptions,
 } from "./content.ts";
@@ -84,7 +84,7 @@ const escapeXml = (value: string): string =>
   regex as one code point (measured: "x\u{1F600}y" is unchanged by this replace).
 */
 const XML_ILLEGAL =
-  // deno-lint-ignore no-control-regex -- naming the forbidden characters IS the point of this pattern
+  // Deliberately names the forbidden control characters of XML 1.0's Char production.
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDFFF]/gu;
 
 const stripXmlIllegal = (xml: string): string => xml.replace(XML_ILLEGAL, "");
@@ -447,7 +447,7 @@ export const processFeed = async (
   feed: Feed,
   signal?: AbortSignal,
   egressOptions?: FetchContentOptions,
-  store?: ContentStore,
+  store?: ArticleCache,
 ): Promise<Feed> => {
   const MAX_ARTICLES = 10;
   let articleCount = 0;

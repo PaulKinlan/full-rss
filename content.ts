@@ -1,6 +1,6 @@
 /*
-  content.ts - one article: fetch it, convert it to markdown, cache the compressed markdown in KV
-  (Cloudflare KV in Workers, Deno KV in Deno Deploy).
+  content.ts - one article: fetch it, convert it to markdown, cache the compressed markdown in
+  Cloudflare Workers KV.
 
   Nothing here knows about feeds or HTTP; the caller hands it a URL. Kept separate from feed.ts and
   server.ts so a change to the cache or the transform cannot collide with a change to the RSS output or the
@@ -26,17 +26,7 @@ import { sanitizeForLog } from "./log-sanitize.ts";
 /** Article cache TTL in seconds (60s — matches Cloudflare KV's minimum expirationTtl). */
 export const ARTICLE_CACHE_TTL_SECONDS = 60;
 
-/** Structural subset of Deno.Kv used by Deno deployments and offline unit tests. */
-export type LegacyKvStore = {
-  get(key: readonly unknown[]): Promise<{ value: unknown }>;
-  set(
-    key: readonly unknown[],
-    value: unknown,
-    options?: { expireIn?: number },
-  ): Promise<unknown>;
-};
-
-/** Platform-neutral binary article cache (backed by Cloudflare KV in Workers). */
+/** Platform-neutral binary article cache (backed by Cloudflare Workers KV). */
 export type ArticleCache = {
   getBytes(key: string): Promise<Uint8Array<ArrayBuffer> | null>;
   putBytes(
@@ -45,8 +35,6 @@ export type ArticleCache = {
     ttlSeconds: number,
   ): Promise<void>;
 };
-
-export type ContentStore = ArticleCache | LegacyKvStore;
 
 export type FetchContentOptions = FetchUrlOptions & {
   /**
@@ -58,39 +46,12 @@ export type FetchContentOptions = FetchUrlOptions & {
   structuredLogs?: boolean;
 };
 
-type DenoKvRuntime = {
-  openKv?: () => Promise<LegacyKvStore>;
-};
-
-// Deno KV is opened LAZILY, on first use. Importing this module (a test importing the transform, for
-// instance) must not need KV permissions or a database handle; only serving and fetching do.
-let db: LegacyKvStore | undefined;
-const kv = async (): Promise<LegacyKvStore> => {
-  if (db != null) return db;
-  const open = (globalThis as { Deno?: DenoKvRuntime }).Deno?.openKv;
-  if (typeof open !== "function") {
-    throw new Error(
-      "No article cache store configured and Deno.openKv is unavailable",
-    );
-  }
-  db = await open();
-  return db;
-};
-
 // The most article we will read, decompressed. An upstream that hands us a giant "article" is refused
 // here rather than buffered into memory (full-rss-apm).
 const MAX_ARTICLE_BYTES = 5 * 1024 * 1024;
 
-// Exported so the Deno entrypoint can open the handle at boot and fail there, loudly, when KV is unavailable -
-// rather than per article inside feed.ts's processFeed error handling, which would silently degrade every
-// feed to summaries only.
-export const openKv = (): Promise<LegacyKvStore> => kv();
-
 export const sha256Hex = (value: string): string =>
   crypto.createHash("sha256").update(value).digest("hex");
-
-const isArticleCache = (store: ContentStore): store is ArticleCache =>
-  "getBytes" in store && typeof store.getBytes === "function";
 
 const logInfo = (
   message: string,
@@ -229,7 +190,7 @@ const policyIdentity = (value: object | undefined): string => {
 */
 /*
   A restart makes the resolver's identity mean something else: the ordinal above lives in one process, and the
-  cache it is part of does not (`Deno.Kv` persists), so the next process can hand the number 1 to a DIFFERENT
+  cache it is part of does not (Workers KV persists), so the next process can hand the number 1 to a DIFFERENT
   resolver and read an article whose hops that other resolver allowed (full-rss-dtc, found reviewing
   full-rss-54i). A per-process nonce keeps custom-resolver entries readable only by the process that wrote them -
   the only claim a per-process policy can honestly make - while the default resolver, which is the same thing in
@@ -267,13 +228,13 @@ export const computePolicyKey = (options: FetchUrlOptions): string => {
 const singleFlightKey = (
   urlHash: string,
   options: FetchUrlOptions,
-  store: ContentStore | undefined,
+  store: ArticleCache | undefined,
 ): string => `${urlHash}|${computePolicyKey(options)}|${policyIdentity(store)}`;
 
 export const fetchContent = async (
   url: string,
   signal?: AbortSignal,
-  store?: ContentStore,
+  store?: ArticleCache,
   options?: FetchContentOptions,
 ): Promise<string> => {
   // The caller's egress policy travels with the request: `selfOrigins` (this service's own host, so an
@@ -291,8 +252,11 @@ export const fetchContent = async (
   // (full-rss-apm - the second-order SSRF lived in this fetch).
   const target = await parseFetchableUrl(url, egressOptions);
 
+  if (store == null) {
+    throw new Error("No article cache store configured");
+  }
+
   const urlHash = sha256Hex(url);
-  const cache = store ?? await kv();
   const flightMap = options?.inFlight ?? inFlightArticles;
 
   // Join an expansion that is already running for this article before touching the cache: the caller waits for
@@ -309,25 +273,19 @@ export const fetchContent = async (
   // configuration, the default resolver), so this costs nothing there; it is the per-caller resolver of a test
   // or an embedder that gets its own entries.
   const policy = computePolicyKey(egressOptions);
-  const legacyKey = [urlHash, policy];
   // Fixed 132-byte ASCII key for Cloudflare KV (512-byte key limit, always safe characters).
   const kvKey = `v1:${urlHash}:${sha256Hex(policy)}`;
 
   // Typed with an explicit ArrayBuffer: the value is fed back to `new Response(...)` below, and a
   // Uint8Array over a (possibly shared) ArrayBufferLike is not a valid BodyInit.
-  let content: Uint8Array<ArrayBuffer> | null | undefined;
-  if (isArticleCache(cache)) {
-    try {
-      content = await cache.getBytes(kvKey);
-    } catch (e) {
-      logError(
-        `Failed to read cached article: ${e}; ${url}`,
-        options?.structuredLogs,
-      );
-    }
-  } else {
-    const contentKV = await cache.get(legacyKey);
-    content = contentKV?.value as Uint8Array<ArrayBuffer> | undefined;
+  let content: Uint8Array<ArrayBuffer> | null = null;
+  try {
+    content = await store.getBytes(kvKey);
+  } catch (e) {
+    logError(
+      `Failed to read cached article: ${e}; ${url}`,
+      options?.structuredLogs,
+    );
   }
 
   if (content != null) {
@@ -411,13 +369,7 @@ export const fetchContent = async (
 
     // Cache failures must not lose an otherwise successfully converted article or become unhandled rejections.
     try {
-      if (isArticleCache(cache)) {
-        await cache.putBytes(kvKey, concatenated, ARTICLE_CACHE_TTL_SECONDS);
-      } else {
-        await cache.set(legacyKey, concatenated, {
-          expireIn: ARTICLE_CACHE_TTL_SECONDS * 1000, // 60 seconds
-        });
-      }
+      await store.putBytes(kvKey, concatenated, ARTICLE_CACHE_TTL_SECONDS);
     } catch (e) {
       logError(
         `Failed to cache article: ${e}; ${url}`,
