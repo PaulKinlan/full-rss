@@ -1,0 +1,32 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "full-rss",
+  "main": "worker.ts",
+  "compatibility_date": "2026-11-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "ARTICLE_CACHE",
+      "id": "bd5eecc0fddc4e8ea42b753f4f3063b7"
+    }
+  ],
+  "vars": {
+    "FULL_RSS_SELF_HOSTS": "full-rss.kinlan-test.workers.dev"
+  },
+  // Use @mixmark-io/domino for HTML parsing inside Workers instead of turndown's browser build
+  "alias": {
+    "turndown": "./lib/turndown-worker.ts"
+  }
+}

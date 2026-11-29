@@ -9,10 +9,13 @@
 */
 
 import { Rss } from "@feed/feed";
-import { Feed } from "@mikaelporttila/rss";
+import type { Feed } from "@mikaelporttila/rss";
 import sanitizeHtml from "sanitize-html";
-import { fetchContent } from "./content.ts";
-import { type FetchUrlOptions } from "./egress.ts";
+import {
+  type ContentStore,
+  fetchContent,
+  type FetchContentOptions,
+} from "./content.ts";
 import { sanitizeForLog } from "./log-sanitize.ts";
 
 /*
@@ -185,16 +188,28 @@ type FeedItem = {
 
 type ItemMetadata = { author?: string; categories: string[] };
 
-class RssWithItemMetadata extends Rss {
+type ChannelArgs = {
+  title: string;
+  description: string;
+  link: string;
+  authors: { name: string; email: string; link?: string }[];
+};
+
+class RssWithItemMetadata {
+  #rss: { addItem(item: FeedItem): void; build(): string };
   #metadata: ItemMetadata[] = [];
+
+  constructor(options: ChannelArgs) {
+    this.#rss = new Rss(options);
+  }
 
   addItemWithMetadata(item: FeedItem, metadata: ItemMetadata): void {
     this.#metadata.push(metadata);
-    this.addItem(item);
+    this.#rss.addItem(item);
   }
 
-  override build(): string {
-    const xml = super.build();
+  build(): string {
+    const xml = this.#rss.build();
     if (this.#metadata.length === 0) {
       return xml;
     }
@@ -431,7 +446,8 @@ export const exportFeed = (feed: Feed): string => {
 export const processFeed = async (
   feed: Feed,
   signal?: AbortSignal,
-  egressOptions?: FetchUrlOptions,
+  egressOptions?: FetchContentOptions,
+  store?: ContentStore,
 ): Promise<Feed> => {
   const MAX_ARTICLES = 10;
   let articleCount = 0;
@@ -461,13 +477,23 @@ export const processFeed = async (
       item.content.value = await fetchContent(
         url,
         signal,
-        undefined,
+        store,
         egressOptions,
       );
     } catch (e) {
       // There was an error parsing the content, let's just skip this article rather than nuke the feed.
       if (signal?.aborted) throw e;
-      console.error(sanitizeForLog(`Failed to fetch content for ${url}, ${e}`));
+      if (egressOptions?.structuredLogs) {
+        console.error(
+          JSON.stringify({
+            message: sanitizeForLog(`Failed to fetch content for ${url}, ${e}`),
+          }),
+        );
+      } else {
+        console.error(
+          sanitizeForLog(`Failed to fetch content for ${url}, ${e}`),
+        );
+      }
     }
     articleCount++;
   }

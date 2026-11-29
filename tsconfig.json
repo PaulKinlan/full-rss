@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true,
+    "esModuleInterop": true,
+    "types": [
+      "./worker-configuration.d.ts",
+      "@cloudflare/vitest-pool-workers/types"
+    ]
+  },
+  "include": [
+    "worker.ts",
+    "server.ts",
+    "feed.ts",
+    "content.ts",
+    "egress.ts",
+    "log-sanitize.ts",
+    "templates/**/*.ts",
+    "tests/worker/**/*.ts",
+    "worker-configuration.d.ts"
+  ]
+}

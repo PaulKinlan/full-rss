@@ -224,25 +224,49 @@ const isBlockedName = (host: string): boolean =>
 
 export type ResolveDns = (hostname: string) => Promise<string[]>;
 
+type DenoRuntime = {
+  permissions?: {
+    querySync?: (descriptor: { name: "net" }) => { state: string };
+  };
+  resolveDns?: (hostname: string, type: "A" | "AAAA") => Promise<string[]>;
+  errors?: {
+    NotFound?: new (...args: unknown[]) => Error;
+  };
+};
+
+const getDeno = (): DenoRuntime | undefined =>
+  (globalThis as { Deno?: DenoRuntime }).Deno;
+
 const netPermissionGranted = (): boolean => {
+  const deno = getDeno();
+  if (deno == null) return true; // Cloudflare Workers / non-Deno runtimes have no permission gate
   try {
-    return Deno.permissions.querySync({ name: "net" }).state === "granted";
+    return deno.permissions?.querySync?.({ name: "net" }).state === "granted";
   } catch {
     return true; // no permissions API in this runtime: assume egress is possible
   }
 };
 
 /**
- * Deno reports "this name has no records of that type" as a `NotFound` REJECTION, not an empty array -
- * measured on this VM: `ipv4.google.com` answers AAAA with NotFound and `ipv6.google.com` answers A with
- * NotFound, and both are ordinary hosts. That is the NODATA case a v4-only or v6-only host produces, so it
- * means "no answers of this family" and must not be read as a failed lookup. The name check is belt and
- * braces for a runtime that re-wraps the error instead of preserving the class.
+ * Report whether a DNS lookup error means NODATA (no records of that address family) rather than a failed
+ * lookup. Deno reports NODATA as a `NotFound` rejection (`ipv4.google.com` answers AAAA with NotFound and
+ * `ipv6.google.com` answers A with NotFound). Node.js and Cloudflare Workers' `node:dns/promises` (over
+ * Cloudflare DNS 1.1.1.1 DoH) report NODATA with error code `ENODATA` (or `NODATA`). Any other error
+ * (SERVFAIL, timeout, refused) is treated as a failed lookup so partial failures still fail closed
+ * (full-rss-2h8).
  */
-const isNoRecords = (e: unknown): boolean =>
-  e instanceof Deno.errors.NotFound ||
-  (typeof e === "object" && e !== null &&
-    (e as { name?: unknown }).name === "NotFound");
+const isNoRecords = (e: unknown): boolean => {
+  const deno = getDeno();
+  if (deno?.errors?.NotFound != null && e instanceof deno.errors.NotFound) {
+    return true;
+  }
+  if (typeof e === "object" && e !== null) {
+    const err = e as { name?: unknown; code?: unknown };
+    if (err.name === "NotFound") return true;
+    if (err.code === "ENODATA" || err.code === "NODATA") return true;
+  }
+  return false;
+};
 
 /**
  * One settled lookup's answers. A rejection that is not NODATA is a lookup that DID NOT HAPPEN, and
@@ -259,6 +283,7 @@ const answersOf = (
 ): string[] => {
   if (result.status === "fulfilled") return result.value;
   if (isNoRecords(result.reason)) return [];
+  if (result.reason instanceof BlockedUrlError) throw result.reason;
   throw new Error(
     `${hostname} ${type} lookup failed (${
       result.reason instanceof Error
@@ -268,12 +293,110 @@ const answersOf = (
   );
 };
 
-const resolveForValidation: ResolveDns = async (hostname) => {
+/** Cloudflare DNS-over-HTTPS JSON endpoint used in Cloudflare Workers (where Deno.resolveDns is absent). */
+const DOH_ENDPOINT = "https://cloudflare-dns.com/dns-query";
+/** Maximum bytes accepted from a single DoH JSON response. */
+const MAX_DOH_BYTES = 64 * 1024;
+const DNS_TYPE_A = 1;
+const DNS_TYPE_CNAME = 5;
+const DNS_TYPE_AAAA = 28;
+
+type DohResponse = {
+  Status?: unknown;
+  Answer?: Array<{ type?: unknown; data?: unknown }>;
+};
+
+const defaultDnsAvailable = (): boolean => {
+  const deno = getDeno();
+  if (deno != null) {
+    return typeof deno.resolveDns === "function";
+  }
+  return typeof globalThis.fetch === "function";
+};
+
+/**
+ * Resolve A or AAAA records via Cloudflare DNS-over-HTTPS JSON API (RFC 8427) in Cloudflare Workers.
+ *
+ * Why direct DoH instead of `node:dns/promises`: workerd's `node:dns/promises` returns CNAME target names
+ * (`type: 5`) mixed into `resolve4()`/`resolve6()` results (e.g. `paul.kinlan.me` returns `["alias.zeit.co.",
+ * "76.76.21.142", ...]`), and lacks `AbortSignal` support. Direct DoH lets us:
+ *   - require RCODE `Status === 0` (NOERROR), failing closed on SERVFAIL (2), NXDOMAIN (3), REFUSED (5), etc.;
+ *   - inspect CNAME targets (`type: 5`) and refuse any pointing at local names (`localhost`/`*.local`/`*.internal`);
+ *   - extract only true `type: 1` (A) or `type: 28` (AAAA) IP records (NODATA cleanly returns `[]`);
+ *   - bound every DNS query in time (`AbortSignal.timeout`) and memory (`MAX_DOH_BYTES`).
+ */
+const resolveViaDoh = async (
+  hostname: string,
+  type: "A" | "AAAA",
+  callerSignal?: AbortSignal,
+): Promise<string[]> => {
+  callerSignal?.throwIfAborted();
+  const queryUrl = new URL(DOH_ENDPOINT);
+  queryUrl.searchParams.set("name", hostname);
+  queryUrl.searchParams.set("type", type);
+  const signal = callerSignal == null
+    ? AbortSignal.timeout(FETCH_TIMEOUT_MS)
+    : AbortSignal.any([callerSignal, AbortSignal.timeout(FETCH_TIMEOUT_MS)]);
+  const response = await fetch(queryUrl, {
+    headers: { accept: "application/dns-json" },
+    redirect: "manual",
+    signal,
+  });
+  if (response.status !== 200) {
+    await response.body?.cancel();
+    throw new Error(`DoH returned HTTP ${response.status}`);
+  }
+  const body = await readCappedText(response, MAX_DOH_BYTES);
+  let parsed: DohResponse;
+  try {
+    parsed = JSON.parse(body) as DohResponse;
+  } catch {
+    throw new Error("DoH returned malformed JSON");
+  }
+  if (parsed.Status !== 0) {
+    throw new Error(`DNS status ${String(parsed.Status)}`);
+  }
+  const expectedType = type === "A" ? DNS_TYPE_A : DNS_TYPE_AAAA;
+  const ips: string[] = [];
+  for (const record of parsed.Answer ?? []) {
+    if (record.type === DNS_TYPE_CNAME && typeof record.data === "string") {
+      const target = record.data.toLowerCase().replace(/\.+$/, "");
+      if (isBlockedName(target)) {
+        throw new BlockedUrlError(
+          `${hostname} CNAMEs to local name ${target}`,
+        );
+      }
+      continue;
+    }
+    if (record.type === expectedType && typeof record.data === "string") {
+      ips.push(record.data);
+    }
+  }
+  return ips;
+};
+
+const resolveRecord = (
+  hostname: string,
+  type: "A" | "AAAA",
+  signal?: AbortSignal,
+): Promise<string[]> => {
+  const deno = getDeno();
+  if (deno != null) {
+    return deno.resolveDns!(hostname, type);
+  }
+  return resolveViaDoh(hostname, type, signal);
+};
+
+const resolveForValidation = async (
+  hostname: string,
+  signal?: AbortSignal,
+): Promise<string[]> => {
   // Both record types, because a host may hold only one of them. "No records of this type" arrives as a
-  // rejection (see isNoRecords) and contributes nothing; any other rejection refuses the URL.
+  // rejection in Deno (see isNoRecords) or an empty list in DoH (Status 0 with no matching Answer) and
+  // contributes nothing; any other rejection refuses the URL.
   const [a, aaaa] = await Promise.allSettled([
-    Deno.resolveDns(hostname, "A"),
-    Deno.resolveDns(hostname, "AAAA"),
+    resolveRecord(hostname, "A", signal),
+    resolveRecord(hostname, "AAAA", signal),
   ]);
   return [
     ...answersOf(a, hostname, "A"),
@@ -304,6 +427,12 @@ export type FetchUrlOptions = {
    *     comparison happens. server.ts always passes one of the first two.
    */
   selfAddresses?: readonly string[] | null;
+  /**
+   * Optional per-request DNS answer memo for the default resolver (never shared across requests). Avoids
+   * redundant DoH subrequests when one feed expands multiple articles on the same hostname while still
+   * re-running `assertAnswersFetchable` on every target and resolving every new redirect hostname fresh.
+   */
+  dnsCache?: Map<string, string[]>;
 };
 
 /**
@@ -478,7 +607,9 @@ export const resolveSelfAddresses = async (
   resolveDns?: ResolveDns,
 ): Promise<string[] | null> => {
   const resolver = resolveDns ??
-    (netPermissionGranted() ? resolveForValidation : undefined);
+    (netPermissionGranted() && defaultDnsAvailable()
+      ? resolveForValidation
+      : undefined);
   const addresses: string[] = [];
   let complete = true;
   for (const origin of origins) {
@@ -623,20 +754,27 @@ export const parseFetchableUrl = async (
   // No net permission means fetch itself is impossible (and keeps offline tests network-free). If egress
   // is available, a missing DNS API must not silently bypass the private-address check.
   if (!netPermissionGranted()) return url;
-  if (typeof Deno.resolveDns !== "function") {
+  if (!defaultDnsAvailable()) {
     throw new BlockedUrlError(`${address} cannot be validated without DNS`);
   }
+  const cachedAnswers = options?.dnsCache?.get(address);
   let answers: string[];
-  try {
-    answers = await resolveForValidation(address);
-  } catch (e) {
-    throw new BlockedUrlError(
-      `${address} could not be resolved (${
-        e instanceof Error ? e.message : String(e)
-      })`,
-    );
+  if (cachedAnswers != null) {
+    answers = cachedAnswers;
+  } else {
+    try {
+      answers = await resolveForValidation(address, options?.signal);
+    } catch (e) {
+      if (e instanceof BlockedUrlError) throw e;
+      throw new BlockedUrlError(
+        `${address} could not be resolved (${
+          e instanceof Error ? e.message : String(e)
+        })`,
+      );
+    }
   }
   assertAnswersFetchable(address, answers);
+  options?.dnsCache?.set(address, answers);
   return url;
 };
 

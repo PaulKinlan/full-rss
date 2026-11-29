@@ -1,5 +1,6 @@
 /*
-  content.ts - one article: fetch it, convert it to markdown, cache the compressed markdown in Deno KV.
+  content.ts - one article: fetch it, convert it to markdown, cache the compressed markdown in KV
+  (Cloudflare KV in Workers, Deno KV in Deno Deploy).
 
   Nothing here knows about feeds or HTTP; the caller hands it a URL. Kept separate from feed.ts and
   server.ts so a change to the cache or the transform cannot collide with a change to the RSS output or the
@@ -22,19 +23,97 @@ import {
 } from "./egress.ts";
 import { sanitizeForLog } from "./log-sanitize.ts";
 
+/** Article cache TTL in seconds (60s — matches Cloudflare KV's minimum expirationTtl). */
+export const ARTICLE_CACHE_TTL_SECONDS = 60;
+
+/** Structural subset of Deno.Kv used by Deno deployments and offline unit tests. */
+export type LegacyKvStore = {
+  get(key: readonly unknown[]): Promise<{ value: unknown }>;
+  set(
+    key: readonly unknown[],
+    value: unknown,
+    options?: { expireIn?: number },
+  ): Promise<unknown>;
+};
+
+/** Platform-neutral binary article cache (backed by Cloudflare KV in Workers). */
+export type ArticleCache = {
+  getBytes(key: string): Promise<Uint8Array<ArrayBuffer> | null>;
+  putBytes(
+    key: string,
+    value: Uint8Array<ArrayBuffer>,
+    ttlSeconds: number,
+  ): Promise<void>;
+};
+
+export type ContentStore = ArticleCache | LegacyKvStore;
+
+export type FetchContentOptions = FetchUrlOptions & {
+  /**
+   * Optional request-scoped single-flight map. Cloudflare Workers passes a fresh Map per HTTP request so
+   * duplicate article links within one feed coalesce without sharing I/O promises across Worker requests.
+   */
+  inFlight?: Map<string, Promise<string>>;
+  /** Emit structured JSON logs (used in Cloudflare Workers Observability). */
+  structuredLogs?: boolean;
+};
+
+type DenoKvRuntime = {
+  openKv?: () => Promise<LegacyKvStore>;
+};
+
 // Deno KV is opened LAZILY, on first use. Importing this module (a test importing the transform, for
 // instance) must not need KV permissions or a database handle; only serving and fetching do.
-let db: Deno.Kv | undefined;
-const kv = async (): Promise<Deno.Kv> => (db ??= await Deno.openKv());
+let db: LegacyKvStore | undefined;
+const kv = async (): Promise<LegacyKvStore> => {
+  if (db != null) return db;
+  const open = (globalThis as { Deno?: DenoKvRuntime }).Deno?.openKv;
+  if (typeof open !== "function") {
+    throw new Error(
+      "No article cache store configured and Deno.openKv is unavailable",
+    );
+  }
+  db = await open();
+  return db;
+};
 
 // The most article we will read, decompressed. An upstream that hands us a giant "article" is refused
 // here rather than buffered into memory (full-rss-apm).
 const MAX_ARTICLE_BYTES = 5 * 1024 * 1024;
 
-// Exported so the entrypoint can open the handle at boot and fail there, loudly, when KV is unavailable -
+// Exported so the Deno entrypoint can open the handle at boot and fail there, loudly, when KV is unavailable -
 // rather than per article inside feed.ts's processFeed error handling, which would silently degrade every
 // feed to summaries only.
-export const openKv = (): Promise<Deno.Kv> => kv();
+export const openKv = (): Promise<LegacyKvStore> => kv();
+
+export const sha256Hex = (value: string): string =>
+  crypto.createHash("sha256").update(value).digest("hex");
+
+const isArticleCache = (store: ContentStore): store is ArticleCache =>
+  "getBytes" in store && typeof store.getBytes === "function";
+
+const logInfo = (
+  message: string,
+  extra: Record<string, unknown>,
+  structured: boolean | undefined,
+): void => {
+  if (structured) {
+    console.log(JSON.stringify({ message: sanitizeForLog(message), ...extra }));
+  } else {
+    console.log(sanitizeForLog(message), ...Object.values(extra));
+  }
+};
+
+const logError = (
+  message: string,
+  structured: boolean | undefined,
+): void => {
+  if (structured) {
+    console.error(JSON.stringify({ message: sanitizeForLog(message) }));
+  } else {
+    console.error(sanitizeForLog(message));
+  }
+};
 
 export const convertToMarkdown = (html: string): string => {
   const turndown = new TurndownService();
@@ -78,7 +157,7 @@ export const convertToMarkdown = (html: string): string => {
     replacement: (content: string) => content,
   });
 
-  const markdown = turndown.turndown(bodyText);
+  const markdown = turndown.turndown(bodyText ?? "");
   return `# ${title}\n\n${markdown}`;
 };
 
@@ -96,7 +175,7 @@ const renderArticle = async (
     MAX_ARTICLE_BYTES,
   );
 
-  return sanitizeHtml(marked.parse(newContent));
+  return sanitizeHtml(await marked.parse(newContent));
 };
 
 /*
@@ -156,20 +235,28 @@ const policyIdentity = (value: object | undefined): string => {
   the only claim a per-process policy can honestly make - while the default resolver, which is the same thing in
   every process, keeps its entries shareable across restarts (which is the only configuration a deployment runs).
 */
-const processNonce = crypto.randomUUID();
+/*
+  Lazily initialized so Cloudflare Workers never invokes random UUID generation at module global scope
+  during startup. Only custom injected resolvers read this nonce; the default production resolver uses the
+  constant key `"default"` so cached entries stay shareable across restarts and Workers isolates.
+*/
+let processNonce: string | undefined;
+const getProcessNonce = (): string => (processNonce ??= crypto.randomUUID());
 
 const resolverKey = (resolveDns: FetchUrlOptions["resolveDns"]): string =>
   resolveDns == null
     ? "default"
-    : `custom:${processNonce}:${policyIdentity(resolveDns)}`;
+    : `custom:${getProcessNonce()}:${policyIdentity(resolveDns)}`;
 
-const policyKey = (options: FetchUrlOptions): string => {
+export const computePolicyKey = (options: FetchUrlOptions): string => {
   // `null` is a real state - "this deployment has addresses we could not learn" (full-rss-pxq) - so it is
   // spelled distinctly from "no addresses were supplied at all" rather than collapsed into an empty list.
+  // Sort & deduplicate both sets so DNS round-robin ordering across isolates produces identical cache keys.
+  const origins = [...new Set(options.selfOrigins ?? [])].sort().join(",");
   const addresses = options.selfAddresses === null
     ? String.fromCharCode(0) + "unknown"
-    : (options.selfAddresses ?? []).join(",");
-  return `${(options.selfOrigins ?? []).join(",")}|${addresses}|` +
+    : [...new Set(options.selfAddresses ?? [])].sort().join(",");
+  return `${origins}|${addresses}|` +
     resolverKey(options.resolveDns);
 };
 
@@ -180,19 +267,22 @@ const policyKey = (options: FetchUrlOptions): string => {
 const singleFlightKey = (
   urlHash: string,
   options: FetchUrlOptions,
-  store: Pick<Deno.Kv, "get" | "set"> | undefined,
-): string => `${urlHash}|${policyKey(options)}|${policyIdentity(store)}`;
+  store: ContentStore | undefined,
+): string => `${urlHash}|${computePolicyKey(options)}|${policyIdentity(store)}`;
 
 export const fetchContent = async (
   url: string,
   signal?: AbortSignal,
-  store?: Pick<Deno.Kv, "get" | "set">,
-  options?: FetchUrlOptions,
+  store?: ContentStore,
+  options?: FetchContentOptions,
 ): Promise<string> => {
   // The caller's egress policy travels with the request: `selfOrigins` (this service's own host, so an
   // article link cannot point back at us - full-rss-qxz) and any resolver a suite injects.
   const egressOptions: FetchUrlOptions = {
-    ...options,
+    resolveDns: options?.resolveDns,
+    selfOrigins: options?.selfOrigins,
+    selfAddresses: options?.selfAddresses,
+    dnsCache: options?.dnsCache,
     signal: signal ?? options?.signal,
   };
 
@@ -201,13 +291,14 @@ export const fetchContent = async (
   // (full-rss-apm - the second-order SSRF lived in this fetch).
   const target = await parseFetchableUrl(url, egressOptions);
 
-  const urlHash = crypto.createHash("sha256").update(url).digest("hex");
+  const urlHash = sha256Hex(url);
   const cache = store ?? await kv();
+  const flightMap = options?.inFlight ?? inFlightArticles;
 
   // Join an expansion that is already running for this article before touching the cache: the caller waits for
   // the work instead of repeating it, and gets exactly the document the first caller gets.
   const flightKey = singleFlightKey(urlHash, egressOptions, store);
-  const inFlight = inFlightArticles.get(flightKey);
+  const inFlight = flightMap.get(flightKey);
   if (inFlight != null) {
     return await inFlight;
   }
@@ -217,11 +308,27 @@ export const fetchContent = async (
   // hand it content its own policy refuses (full-rss-54i). In a deployment the policy is constant (one
   // configuration, the default resolver), so this costs nothing there; it is the per-caller resolver of a test
   // or an embedder that gets its own entries.
-  const cacheKey = [urlHash, policyKey(egressOptions)];
-  const contentKV = await cache.get(cacheKey);
+  const policy = computePolicyKey(egressOptions);
+  const legacyKey = [urlHash, policy];
+  // Fixed 132-byte ASCII key for Cloudflare KV (512-byte key limit, always safe characters).
+  const kvKey = `v1:${urlHash}:${sha256Hex(policy)}`;
+
   // Typed with an explicit ArrayBuffer: the value is fed back to `new Response(...)` below, and a
   // Uint8Array over a (possibly shared) ArrayBufferLike is not a valid BodyInit.
-  const content = contentKV?.value as Uint8Array<ArrayBuffer> | undefined;
+  let content: Uint8Array<ArrayBuffer> | null | undefined;
+  if (isArticleCache(cache)) {
+    try {
+      content = await cache.getBytes(kvKey);
+    } catch (e) {
+      logError(
+        `Failed to read cached article: ${e}; ${url}`,
+        options?.structuredLogs,
+      );
+    }
+  } else {
+    const contentKV = await cache.get(legacyKey);
+    content = contentKV?.value as Uint8Array<ArrayBuffer> | undefined;
+  }
 
   if (content != null) {
     return await renderArticle(content);
@@ -232,7 +339,7 @@ export const fetchContent = async (
   // start an expansion (measured: three concurrent requests for one cold feed fetched the second article
   // three times). Reading the map and inserting into it in one uninterrupted block is what makes the
   // registration atomic, and JS's single thread is the only lock this needs.
-  const raced = inFlightArticles.get(flightKey);
+  const raced = flightMap.get(flightKey);
   if (raced != null) {
     return await raced;
   }
@@ -292,7 +399,7 @@ export const fetchContent = async (
       totalSize += value.byteLength;
     }
 
-    console.log(sanitizeForLog(url), totalSize);
+    logInfo(url, { compressedBytes: totalSize }, options?.structuredLogs);
 
     const concatenated = new Uint8Array(totalSize);
     let offset = 0;
@@ -304,23 +411,30 @@ export const fetchContent = async (
 
     // Cache failures must not lose an otherwise successfully converted article or become unhandled rejections.
     try {
-      await cache.set(cacheKey, concatenated, {
-        expireIn: 60 * 1000, // 60 seconds
-      });
+      if (isArticleCache(cache)) {
+        await cache.putBytes(kvKey, concatenated, ARTICLE_CACHE_TTL_SECONDS);
+      } else {
+        await cache.set(legacyKey, concatenated, {
+          expireIn: ARTICLE_CACHE_TTL_SECONDS * 1000, // 60 seconds
+        });
+      }
     } catch (e) {
-      console.error(sanitizeForLog(`Failed to cache article: ${e}; ${url}`));
+      logError(
+        `Failed to cache article: ${e}; ${url}`,
+        options?.structuredLogs,
+      );
     }
 
     return await renderArticle(concatenated);
   })();
 
   // Register before awaiting, so a caller arriving in the same turn joins this run rather than starting one.
-  inFlightArticles.set(flightKey, expansion);
+  flightMap.set(flightKey, expansion);
   try {
     return await expansion;
   } finally {
     // Only the run that registered an entry removes it, and only once it has settled: what stays in the map is
     // exactly what is in flight.
-    inFlightArticles.delete(flightKey);
+    flightMap.delete(flightKey);
   }
 };

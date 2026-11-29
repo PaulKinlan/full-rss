@@ -62,6 +62,8 @@ export const es = () => new EventSource("https://example.com/sse");
 export const xhr = () => new XMLHttpRequest();
 export const nodeHttp = () => import("node:http");
 export const nodeNet = () => import("node:net");
+export const nodeDns = () => import("node:dns/promises");
+export const cfSockets = () => import("cloudflare:sockets");
 export const renamed = () => {
   const { fetch: f } = globalThis;
   return f;
@@ -79,10 +81,11 @@ out=$(bash "$CHECK" "$fixture" 2>&1); rc=$?
   || bad "another network entry point outside egress.ts fails the check" "exit $rc: $out"
 for needle in \
   'outbound.ts:1:' 'outbound.ts:2:' 'outbound.ts:3:' 'outbound.ts:4:' 'outbound.ts:5:' \
-  'outbound.ts:6:' 'outbound.ts:7:' 'outbound.ts:8:' 'outbound.ts:9:' 'outbound.ts:11:'; do
+  'outbound.ts:6:' 'outbound.ts:7:' 'outbound.ts:8:' 'outbound.ts:9:' 'outbound.ts:10:' \
+  'outbound.ts:11:' 'outbound.ts:13:'; do
   has "$out" "$needle" "outbound line ${needle#outbound.ts:} is reported"
 done
-has "$out" 'outbound.ts:11:' "the DESTRUCTURED fetch (const { fetch: f } = globalThis) is reported"
+has "$out" 'outbound.ts:13:' "the DESTRUCTURED fetch (const { fetch: f } = globalThis) is reported"
 has "$out" 'listens.ts:1:' "a listener outside server.ts is reported"
 hasnt "$out" 'server.ts:2:' "the listener in server.ts is allowed"
 

@@ -53,9 +53,10 @@ EGRESS="$ROOT/egress.ts"
 # can prove each alternative fires - a lint nobody exercised is a lint that fails open.
 PATTERN='(^|[^A-Za-z0-9_$.])fetch\(|(self|window|globalThis)[[:space:]]*(\.[[:space:]]*fetch|\[[[:space:]]*["'\'']fetch["'\''])|=[[:space:]]*fetch[[:space:]]*[;,)]|[(,][[:space:]]*fetch[[:space:]]*[),]|\{[^{}]*\bfetch\b[^{}]*\}[[:space:]]*=[^=]'
 
-# The other ways out, and the DNS half of the policy. `node:` imports are matched on the specifier so
-# `import("node:http")` and `new (await import("node:net"))` both count.
-NETWORK_PATTERN='Deno\.(connect|connectTls|createHttpClient|resolveDns)[[:space:]]*\(|new[[:space:]]+(WebSocket|EventSource|XMLHttpRequest)[[:space:]]*\(|(^|[^A-Za-z0-9_$.])(WebSocket|EventSource)\(|["'\'']node:(http|https|http2|net|tls|dgram)["'\'']'
+# The other ways out, and the DNS half of the policy. `node:` and `cloudflare:sockets` imports are matched
+# on the specifier so `import("node:http")`, `import("node:dns/promises")` and `import("cloudflare:sockets")`
+# all count.
+NETWORK_PATTERN='Deno\.(connect|connectTls|createHttpClient|resolveDns)[[:space:]]*\(|new[[:space:]]+(WebSocket|EventSource|XMLHttpRequest)[[:space:]]*\(|(^|[^A-Za-z0-9_$.])(WebSocket|EventSource)\(|["'\'']node:(http|https|http2|net|tls|dgram|dns(/promises)?)["'\'']|["'\'']cloudflare:sockets["'\'']'
 
 # Inbound listeners: legitimate in server.ts and nowhere else.
 INBOUND_PATTERN='Deno\.(serve|listen)(Tls)?[[:space:]]*\('
@@ -97,7 +98,7 @@ while IFS= read -r -d '' file; do
     )
   fi
 done < <(
-  find "$ROOT" -name '*.ts' -type f \
+  find "$ROOT" -name '*.ts' -not -name '*.d.ts' -type f \
     -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path "$ROOT/tests/*" \
     -print0 | sort -z
 )

@@ -2,18 +2,46 @@
 
 ## Description
 
-Full RSS is a Deno-based application that takes an RSS feed and returns the full
-content of each article in the same RSS feed. It uses KV storage for caching the
-full content of each article.
+Full RSS takes an RSS or Atom feed and returns an RSS 2.0 feed containing the
+full content of each article. It runs on **Cloudflare Workers** (`worker.ts`,
+with Workers KV for gzipped article caching and `caches.default` for expanded
+feed caching) and remains compatible with **Deno** (`main.ts`, with Deno KV).
 
 ## Features
 
-- Fetches and processes RSS feeds to include full article content.
-- Converts HTML content to Markdown.
-- Caches article content to improve performance.
-- Supports Atom and RSS feed formats.
+- Fetches and processes RSS and Atom feeds to include full article content.
+- Converts HTML content to Markdown (`cheerio` + `turndown`) and renders
+  sanitized HTML (`marked` + `sanitize-html`).
+- Caches gzipped article Markdown in Cloudflare KV (`ARTICLE_CACHE`, 60s
+  `expirationTtl`) and expanded RSS responses in `caches.default` (60s TTL on
+  custom domains).
+- Strict SSRF, redirect, DNS, byte-cap, and self-expansion egress protections
+  (`egress.ts`, documented in `THREAT_MODEL.md`).
 
-## Installation
+## Cloudflare Workers (Primary Deployment)
+
+### Setup & Development
+
+```sh
+npm install
+npm run cf-typegen   # generate worker-configuration.d.ts from wrangler.jsonc
+npm run typecheck    # TypeScript check
+npm test             # Vitest + @cloudflare/vitest-pool-workers inside workerd
+npm run dev          # local wrangler dev server
+npm run deploy       # deploy to Cloudflare Workers
+```
+
+Configuration lives in `wrangler.jsonc`:
+
+- **Entrypoint:** `worker.ts`
+- **KV Namespace:** `ARTICLE_CACHE` -> `full-rss-cache`
+- **Vars:** `FULL_RSS_SELF_HOSTS` (set to the deployed Worker host(s) so the
+  self-expansion guard never relies on client-controlled `Host` headers)
+- **Observability:** Workers Logs & Traces enabled (`head_sampling_rate: 1`)
+- **Module alias:** `turndown` -> `./lib/turndown-worker.ts` (uses
+  `@mixmark-io/domino` in Workers instead of turndown's browser build)
+
+## Deno (Legacy / Local Compatibility)
 
 1. Install [Deno](https://deno.land/).
 2. Clone this repository.
@@ -93,15 +121,17 @@ it under `import.meta.main` — so every domain function is importable from a
 test. The application is split so that a change to one concern cannot collide
 with another:
 
-| file                 | what it owns                                                              |
-| -------------------- | ------------------------------------------------------------------------- |
-| `main.ts`            | the entrypoint Deno Deploy runs; boot only                                |
-| `server.ts`          | HTTP routing, status codes and the socket (`serve()`)                     |
-| `egress.ts`          | every outbound fetch: target validation, redirects, caps (`guardedFetch`) |
-| `log-sanitize.ts`    | attacker-controlled text made safe to log (`sanitizeForLog`)              |
-| `feed.ts`            | a parsed feed to the RSS 2.0 document (`exportFeed`, `processFeed`)       |
-| `content.ts`         | article fetch, HTML to markdown, gzipped KV cache (`fetchContent`)        |
-| `templates/index.ts` | the HTML landing/error page                                               |
+| file                     | what it owns                                                            |
+| ------------------------ | ----------------------------------------------------------------------- |
+| `worker.ts`              | the Cloudflare Workers entrypoint; wires KV, Cache API, and `waitUntil` |
+| `lib/turndown-worker.ts` | Workers `@mixmark-io/domino` adapter aliased for `turndown`             |
+| `main.ts`                | the entrypoint Deno Deploy runs; boot only                              |
+| `server.ts`              | HTTP routing, status codes, feed cache, and the socket (`serve()`)      |
+| `egress.ts`              | every outbound fetch: target validation, DNS/DoH, redirects, caps       |
+| `log-sanitize.ts`        | attacker-controlled text made safe to log (`sanitizeForLog`)            |
+| `feed.ts`                | a parsed feed to the RSS 2.0 document (`exportFeed`, `processFeed`)     |
+| `content.ts`             | article fetch, HTML to markdown, gzipped KV cache (`fetchContent`)      |
+| `templates/index.ts`     | the HTML landing/error page                                             |
 
 ## Endpoints
 
